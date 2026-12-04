@@ -6,7 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本机的会话。你可以在一个界面里查找对话、预览内容、备份恢复、移动会话目录，也可以修复部分索引和可见性问题。
+CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本机的会话，并支持 Antigravity（CLI 与桌面端）会话的只读查看。你可以在一个界面里查找对话、预览内容、备份恢复、移动会话目录，也可以修复部分索引和可见性问题。
 
 [下载最新版](https://github.com/ccpopy/cc-sessions/releases/latest) · [查看功能](#功能模块) · [进阶功能](#进阶功能) · [常见问题](#常见问题) · [开发与打包](#开发与打包)
 
@@ -16,7 +16,7 @@ CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本�
 
 | 你属于哪类用户 | 推荐方式 | 从哪里开始 |
 | --- | --- | --- |
-| 在电脑上使用 Codex、Claude Code、OpenCode 或 Cursor | 桌面版 | [安装](#安装) |
+| 在电脑上使用 Codex、Claude Code、OpenCode、Cursor 或 Antigravity | 桌面版 | [安装](#安装) |
 | 在 WSL、服务器或 SSH 环境中管理会话 | `cc-sessions` 命令行或自带网页界面 | [命令行与 WSL](#命令行与-wsl) |
 | 想修改源码或自行构建安装包 | 从源码运行 | [开发与打包](#开发与打包) |
 
@@ -24,26 +24,26 @@ CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本�
 
 ## 功能模块
 
-| 模块 | 可以做什么 | Codex | Claude Code | OpenCode | Cursor |
-| --- | --- | --- | --- | --- | --- |
-| 会话浏览 | 按标题、首条消息、目录或 ID 查找会话 | 支持 | 支持 | 支持 | 支持 |
-| 会话整理 | 重命名、删除、按项目分组，并复制继续对话的命令 | 支持 | 支持 | 支持 | 支持 |
-| 正文搜索与预览 | 搜索完整对话，按时间线查看消息和工具过程 | 支持 | 支持 | 支持 | 支持 |
-| 编辑与撤销 | 修改文本、删除上下文事件、撤销编辑或恢复原始快照 | 支持 | 支持 | 支持 | 不支持 |
-| 备份与恢复 | 为选中的会话创建备份，并在需要时恢复 | 支持 | 支持 | 支持 | 支持 |
-| 导入与导出 | 生成可迁移的会话包，或导出为 Markdown | 支持 | 支持 | 支持 | 支持 |
-| 移动会话目录 | 把会话关联到新的项目目录，并更新相关记录 | 支持 | 支持 | 支持 | 不支持 |
-| 归档 | 隐藏暂时不用的会话，之后可以取消归档 | 支持 | 不支持 | 支持 | 支持 |
-| 会话转换 | 创建新的可续聊会话 | 支持 | 支持 | 不支持 | 只能转出 |
-| Memory 管理 | 新建、浏览、编辑、重命名和删除项目 Memory 文件 | 不接管 | 支持 | 不支持 | 不支持 |
-| 子代理会话 | 单独筛选由子代理产生的会话 | 支持 | 支持 | 支持 | 随主会话管理 |
-| 会话复制与分支 | 复制完整会话，或从指定消息位置创建副本；Codex 另支持模型服务分支 | 支持 | 支持会话复制 | 支持会话复制 | 不支持 |
-| 使用统计 | 查看会话趋势、项目、模型和活跃时间 | 支持 | 支持 | 支持 | 支持 |
-| 修复工具 | 修复部分索引、项目配置和列表可见性问题 | 支持 | 部分支持 | 不支持 | 清理数据库残留 |
+| 模块 | 可以做什么 | Codex | Claude Code | OpenCode | Cursor | Antigravity |
+| --- | --- | --- | --- | --- | --- | --- |
+| 会话浏览 | 按标题、首条消息、目录或 ID 查找会话 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 会话整理 | 重命名、删除、按项目分组，并复制继续对话的命令 | 支持 | 支持 | 支持 | 支持 | 仅按项目分组与复制 CLI 续聊命令 |
+| 正文搜索与预览 | 搜索完整对话，按时间线查看消息和工具过程 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 编辑与撤销 | 修改文本、删除上下文事件、撤销编辑或恢复原始快照 | 支持 | 支持 | 支持 | 不支持 | 不支持 |
+| 备份与恢复 | 为选中的会话创建备份，并在需要时恢复 | 支持 | 支持 | 支持 | 支持 | 不支持 |
+| 导入与导出 | 生成可迁移的会话包，或导出为 Markdown | 支持 | 支持 | 支持 | 支持 | 仅 Markdown 导出 |
+| 移动会话目录 | 把会话关联到新的项目目录，并更新相关记录 | 支持 | 支持 | 支持 | 不支持 | 不支持 |
+| 归档 | 隐藏暂时不用的会话，之后可以取消归档 | 支持 | 不支持 | 支持 | 支持 | 仅只读查看已归档 |
+| 会话转换 | 创建新的可续聊会话 | 支持 | 支持 | 不支持 | 只能转出 | 不支持 |
+| Memory 管理 | 新建、浏览、编辑、重命名和删除项目 Memory 文件 | 不接管 | 支持 | 不支持 | 不支持 | 不接管 |
+| 子代理会话 | 单独筛选由子代理产生的会话 | 支持 | 支持 | 支持 | 随主会话管理 | 支持 |
+| 会话复制与分支 | 复制完整会话，或从指定消息位置创建副本；Codex 另支持模型服务分支 | 支持 | 支持会话复制 | 支持会话复制 | 不支持 | 不支持 |
+| 使用统计 | 查看会话趋势、项目、模型和活跃时间 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 修复工具 | 修复部分索引、项目配置和列表可见性问题 | 支持 | 部分支持 | 不支持 | 清理数据库残留 | 不支持 |
 
 会话转换会创建新的目标会话，不修改来源文件。编辑、导入、移动、恢复和删除会写入本地数据。桌面版会在高风险操作前显示确认信息，CLI 交互菜单会要求输入 `yes`。
 
-Cursor 的会话存在一个共享数据库里，改动方式和其他三个工具不同，使用前请看 [Cursor 会话](#cursor-会话)。
+Cursor 的会话存在一个共享数据库里，改动方式和其他工具不同，使用前请看 [Cursor 会话](#cursor-会话)。Antigravity 当前仅支持只读查看，使用说明见 [Antigravity 会话](#antigravity-会话)。
 
 ## 安装
 
@@ -73,7 +73,7 @@ Cursor 的会话存在一个共享数据库里，改动方式和其他三个工�
 
 Release 最下方的 `Source code (zip)` 和 `Source code (tar.gz)` 是 GitHub 自动生成的源码压缩包，不是桌面版安装包。
 
-第一次打开后，到设置页确认 Codex、Claude Code、OpenCode 和 Cursor 的数据路径。应用会尝试使用默认位置，没有安装的工具可以留空。
+第一次打开后，到设置页确认 Codex、Claude Code、OpenCode、Cursor 和 Antigravity CLI 的数据路径。应用会尝试使用默认位置，没有安装的工具可以留空。
 
 ### 快速开始
 
@@ -114,7 +114,7 @@ Release 最下方的 `Source code (zip)` 和 `Source code (tar.gz)` 是 GitHub �
 
 ### 归档
 
-Codex、OpenCode 和 Cursor 支持归档，Claude Code 暂不支持。归档不会删除会话，普通列表会隐藏归档记录，切换到归档视图后可以取消归档。
+Codex、OpenCode 和 Cursor 支持归档与取消归档，Antigravity 支持只读查看原生已归档会话，Claude Code 暂不支持。归档不会删除会话，普通列表会隐藏归档记录，切换到归档视图后可以查看（支持的 provider 可取消归档）。
 
 Codex 归档视图会按归档来源分组显示：我的归档（手动归档，以及没有来源标识的归档）、切换模型服务时自动归档的同步分支、备份恢复或会话包导入产生的迁移记录；可以用顶部筛选条只看某一类。导出页会保留归档记录供手动选择，并显示“已归档”徽标。Codex 使用本地归档目录保存会话文件，OpenCode 使用自身的原生归档状态。
 
@@ -178,9 +178,17 @@ Cursor 的会话不是一个会话一个文件，而是全部存在 `state.vscdb
 
 判断“无引用的内容块”要做一次全库可达性扫描，大库上诊断需要一些时间。判定规则取的是宽松口径，宁可多留也不会误删；扫描中只要有一处读不出来，这一类就整体跳过，不影响其他类别的清理。
 
+### Antigravity 会话
+
+CC Sessions 支持以只读方式同时扫描 Antigravity CLI（默认 `~/.gemini/antigravity-cli`）与 Antigravity 桌面端（默认 `~/.gemini/antigravity`）的会话记录，并在同 ID 重复时保留最新一条。
+
+- **仅只读查看**：支持会话列表（时间/项目/大小/子会话/已归档视图）、对话与思考过程预览、图片附件查看、提示词时间线、全文搜索、Markdown 导出及统计分析；不支持编辑、重命名、归档修改、目录迁移、备份、导出会话包或删除。
+- **续聊命令**：来自 `agy` CLI 目录的会话会生成 `agy --conversation <id>` 续聊命令并可一键复制；桌面端会话没有独立命令行恢复入口，不展示复制续聊按钮。
+- **历史格式限制**：依赖 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（或 `transcript.jsonl`）读取完整明文对话，早期无 JSONL 日志的 `.pb` 二进制会话会在列表中自动跳过。
+
 ### 统计
 
-统计页汇总本机的 Codex、Claude Code、OpenCode 和 Cursor 数据，可以查看会话数量、活跃趋势、常用项目、模型分布和活跃时段。没有安装或没有配置的数据源会按零会话处理，不影响其他工具。
+统计页汇总本机的 Codex、Claude Code、OpenCode、Cursor 和 Antigravity 数据，可以查看会话数量、活跃趋势、常用项目、模型分布和活跃时段。没有安装或没有配置的数据源会按零会话处理，不影响其他工具。
 
 ### 修复工具
 
@@ -221,7 +229,7 @@ chmod +x cc-sessions
 
 ### 常用命令
 
-`--provider` 用来选择要管理的工具，可填写 `codex`、`claude`、`opencode` 或 `cursor`。列表、搜索、项目和统计命令还可以使用 `all` 汇总多个数据源。
+`--provider` 用来选择要管理的工具，可填写 `codex`、`claude`、`opencode`、`cursor` 或 `antigravity`。列表、搜索、项目和统计命令还可以使用 `all` 汇总多个数据源。
 
 | 用途 | 命令 |
 | --- | --- |
@@ -229,6 +237,7 @@ chmod +x cc-sessions
 | 查看最近会话 | `cc-sessions list --limit 20` |
 | 查看 OpenCode 会话 | `cc-sessions --provider opencode list --limit 20` |
 | 查看 Cursor 会话 | `cc-sessions --provider cursor list --limit 20` |
+| 查看 Antigravity 会话 | `cc-sessions --provider antigravity list --limit 20` |
 | 只看子代理会话 | `cc-sessions --provider codex list --subagent` |
 | 按项目查看并包含归档会话 | `cc-sessions --provider codex projects --archived` |
 | 搜索 Claude Code 对话 | `cc-sessions --provider claude search "关键词"` |
@@ -244,7 +253,7 @@ chmod +x cc-sessions
 | 清理 Cursor 数据库残留 | `cc-sessions repair cursor-residue --prune --kinds orphan_records,orphan_blobs --dry-run` |
 | 启动本地 Web UI | `cc-sessions webui --host 127.0.0.1 --port 17888` |
 
-CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--claude-dir`、`--opencode-dir` 或 `--cursor-dir`。
+CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--claude-dir`、`--opencode-dir`、`--cursor-dir` 或 `--antigravity-dir`。
 
 清理 Cursor 残留时，`--kinds` 必须自己写明要清哪几类，去掉 `--dry-run` 才会真正执行。可选类别是 `empty_sessions`、`orphan_records`、`orphan_blobs`、`orphan_subagents`、`missing_project`，后两类会丢对话。Cursor 的会话没有单独的文件路径，`convert` 和 `preview` 需要的定位符可以用 `cc-sessions --provider cursor --json list` 从 `rollout_path` 字段取。
 
@@ -320,7 +329,7 @@ WSL2 通常可以通过 `http://localhost:17888` 访问。Web UI 仅允许回环
 <details>
 <summary>CC Sessions 默认从哪里读取会话？</summary>
 
-Codex 默认读取 `~/.codex`，Claude Code 默认读取 `~/.claude`，OpenCode 读取当前安装使用的 `opencode.db`。Cursor 读取用户数据目录下的 `globalStorage/state.vscdb`（macOS 在 `~/Library/Application Support/Cursor/User`，Windows 在 `%APPDATA%\Cursor\User`，Linux 在 `~/.config/Cursor/User`），另外还会读取 `~/.cursor/chats` 里 cursor-agent 命令行产生的会话。实际路径可以在设置页查看和修改，CLI 也可以通过目录参数覆盖。
+Codex 默认读取 `~/.codex`，Claude Code 默认读取 `~/.claude`，OpenCode 读取当前安装使用的 `opencode.db`。Cursor 读取用户数据目录下的 `globalStorage/state.vscdb`（macOS 在 `~/Library/Application Support/Cursor/User`，Windows 在 `%APPDATA%\Cursor\User`，Linux 在 `~/.config/Cursor/User`），另外还会读取 `~/.cursor/chats` 里 cursor-agent 命令行产生的会话。Antigravity 默认读取 `~/.gemini/antigravity-cli`（CLI）以及 `~/.gemini/antigravity`（桌面端）。实际路径可以在设置页查看和修改，CLI 也可以通过目录参数覆盖。
 
 </details>
 
@@ -550,6 +559,7 @@ git push origin vX.Y.Z
 
 ## 特别感谢
 
+- [qqqianye](https://github.com/qqqianye) 提出了支持 Antigravity CLI 会话查看的需求（[#59](https://github.com/ccpopy/cc-sessions/issues/59)）。
 - [yeahfeng](https://github.com/yeahfeng) 提供了 WSL 分离数据库布局与 Codex Desktop 版本识别的问题报告，并参与了迁移修复的复现和回归测试（[#58](https://github.com/ccpopy/cc-sessions/issues/58)）。
 - [linux.do](https://linux.do) 社区提供了讨论、测试和问题反馈。
 - [codex-session-cloner](https://github.com/goodnightzsj/codex-session-cloner) 为会话修复和导入导出实现提供了参考。
