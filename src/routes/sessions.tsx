@@ -528,7 +528,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     {
       combo: "delete",
       handler: () => {
-        if (selected.size === 0) return;
+        if (isAntigravity || selected.size === 0) return;
         setDeleteTargets(sessions.filter((s) => selected.has(sessionIdentity(s))));
       },
     },

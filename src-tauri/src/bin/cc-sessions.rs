@@ -725,7 +725,17 @@ fn cmd_stats(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
     }
 }
 
+fn reject_readonly_antigravity(ctx: &CliContext, action: &str) -> CliResult<()> {
+    if matches!(ctx.provider.as_deref(), Some("antigravity")) {
+        return Err(CliError::message(format!(
+            "Antigravity 会话当前仅支持只读查看，暂不支持{action}"
+        )));
+    }
+    Ok(())
+}
+
 fn cmd_backup(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
+    reject_readonly_antigravity(ctx, "备份")?;
     let Some(subcommand) = pop_command(&mut args) else {
         return Err(CliError::message("backup 需要子命令"));
     };
@@ -853,6 +863,7 @@ fn cmd_backup(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
 }
 
 fn cmd_bundle(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
+    reject_readonly_antigravity(ctx, "导入导出")?;
     let Some(subcommand) = pop_command(&mut args) else {
         return Err(CliError::message("bundle 需要子命令"));
     };
@@ -991,6 +1002,7 @@ fn cmd_bundle(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
 }
 
 fn cmd_repair(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
+    reject_readonly_antigravity(ctx, "修复")?;
     let Some(subcommand) = pop_command(&mut args) else {
         return Err(CliError::message("repair 需要子命令"));
     };
@@ -1335,6 +1347,7 @@ fn cmd_repair(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
 }
 
 fn cmd_family(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
+    reject_readonly_antigravity(ctx, "分支管理")?;
     let Some(subcommand) = pop_command(&mut args) else {
         return Err(CliError::message("family 需要子命令"));
     };
@@ -2028,6 +2041,18 @@ mod tests {
         let ctx = test_context("opencode");
         assert_eq!(session_provider(&ctx).unwrap(), "opencode");
         assert_eq!(concrete_provider(&ctx).unwrap(), "opencode");
+    }
+
+    #[test]
+    fn antigravity_provider_is_accepted_for_viewing_and_rejected_for_write_subcommands() {
+        let ctx = test_context("antigravity");
+        assert_eq!(session_provider(&ctx).unwrap(), "antigravity");
+        assert_eq!(concrete_provider(&ctx).unwrap(), "antigravity");
+        assert!(reject_readonly_antigravity(&ctx, "备份").is_err());
+        assert!(reject_readonly_antigravity(&ctx, "导入导出").is_err());
+        assert!(reject_readonly_antigravity(&ctx, "修复").is_err());
+        assert!(reject_readonly_antigravity(&ctx, "分支管理").is_err());
+        assert!(reject_readonly_antigravity(&test_context("codex"), "备份").is_ok());
     }
 
     #[test]

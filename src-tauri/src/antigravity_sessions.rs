@@ -91,10 +91,23 @@ pub fn has_store_data(root: &Path) -> bool {
 }
 
 pub fn validate_data_dir(cli_dir: &Path, app_dir: &Path) -> AppResult<u32> {
-    Ok(collect_sessions(cli_dir, app_dir)?.len() as u32)
+    let deadline = Some(Instant::now() + TOKEN_SCAN_BUDGET);
+    Ok(collect_sessions(cli_dir, app_dir, deadline)?.len() as u32)
 }
 
 pub fn list_sessions(cli_dir: &Path, app_dir: &Path) -> AppResult<Vec<SessionSummary>> {
+    list_sessions_with_budget(cli_dir, app_dir, Some(Instant::now() + TOKEN_SCAN_BUDGET))
+}
+
+pub fn list_sessions_for_stats(cli_dir: &Path, app_dir: &Path) -> AppResult<Vec<SessionSummary>> {
+    list_sessions_with_budget(cli_dir, app_dir, None)
+}
+
+fn list_sessions_with_budget(
+    cli_dir: &Path,
+    app_dir: &Path,
+    deadline: Option<Instant>,
+) -> AppResult<Vec<SessionSummary>> {
     if !has_store_data(cli_dir) && !has_store_data(app_dir) {
         return Err(AppError::NotFound(format!(
             "未找到 Antigravity 会话数据：{} 与 {} 都不存在",
@@ -102,14 +115,17 @@ pub fn list_sessions(cli_dir: &Path, app_dir: &Path) -> AppResult<Vec<SessionSum
             app_dir.to_string_lossy()
         )));
     }
-    let mut out = collect_sessions(cli_dir, app_dir)?;
+    let mut out = collect_sessions(cli_dir, app_dir, deadline)?;
     out.sort_by(SessionSummary::compare_activity_desc);
     Ok(out)
 }
 
-fn collect_sessions(cli_dir: &Path, app_dir: &Path) -> AppResult<Vec<SessionSummary>> {
+fn collect_sessions(
+    cli_dir: &Path,
+    app_dir: &Path,
+    deadline: Option<Instant>,
+) -> AppResult<Vec<SessionSummary>> {
     let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
-    let deadline = Instant::now() + TOKEN_SCAN_BUDGET;
 
     if has_store_data(cli_dir) {
         for session in scan_store(cli_dir, "cli", deadline)? {
@@ -152,7 +168,11 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-fn scan_store(root: &Path, store: &str, deadline: Instant) -> AppResult<Vec<SessionSummary>> {
+fn scan_store(
+    root: &Path,
+    store: &str,
+    deadline: Option<Instant>,
+) -> AppResult<Vec<SessionSummary>> {
     let mut records = load_summaries_db(root);
     let mut seen_ids: HashSet<String> = records
         .iter()
@@ -182,6 +202,13 @@ fn scan_store(root: &Path, store: &str, deadline: Instant) -> AppResult<Vec<Sess
             }
         }
     }
+
+    // 按已知记录时间倒序扫描，确保有限预算下最近会话优先拿到完整 token 与模型信息。
+    records.sort_by(|left, right| {
+        let right_ts = right.last_modified_ms.max(right.last_user_input_ms);
+        let left_ts = left.last_modified_ms.max(left.last_user_input_ms);
+        right_ts.cmp(&left_ts)
+    });
 
     let last_conv_cwds = load_last_conversations_cwds(root);
     let mut out = Vec::new();
@@ -493,21 +520,22 @@ fn read_transcript_meta(
     path: &Path,
     bytes: u64,
     mtime_ms: i64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> TranscriptMeta {
     let stamp = (bytes, mtime_ms);
+    let budget_exhausted = deadline.is_some_and(|limit| Instant::now() >= limit);
     {
         let cache = transcript_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some((cached_stamp, meta)) = cache.get(path) {
-            if *cached_stamp == stamp && (meta.complete || Instant::now() >= deadline) {
+            if *cached_stamp == stamp && (meta.complete || budget_exhausted) {
                 return meta.clone();
             }
         }
     }
 
-    let scan_full = Instant::now() < deadline;
+    let scan_full = !budget_exhausted;
     let meta = scan_transcript_file(path, scan_full).unwrap_or_default();
 
     let mut cache = transcript_cache()
@@ -518,6 +546,40 @@ fn read_transcript_meta(
     }
     cache.insert(path.to_path_buf(), (stamp, meta.clone()));
     meta
+}
+
+fn scan_header_prefix(trimmed: &str) -> &str {
+    let limit = trimmed
+        .find("\"content\"")
+        .into_iter()
+        .chain(trimmed.find("\"thinking\""))
+        .chain(trimmed.find("\"tool_calls\""))
+        .min()
+        .unwrap_or(trimmed.len())
+        .min(512);
+    let mut end = limit;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    &trimmed[..end]
+}
+
+fn is_fast_skippable_generic_line(header: &str) -> bool {
+    header.contains("\"type\":\"GENERIC\"") || header.contains("\"type\": \"GENERIC\"")
+}
+
+fn extract_prefix_created_at_ms(header: &str) -> Option<i64> {
+    let key = header
+        .find("\"created_at\":\"")
+        .map(|pos| pos + "\"created_at\":\"".len())
+        .or_else(|| {
+            header
+                .find("\"created_at\": \"")
+                .map(|pos| pos + "\"created_at\": \"".len())
+        })?;
+    let rest = &header[key..];
+    let end = rest.find('"')?;
+    parse_timestamp_ms(&rest[..end])
 }
 
 fn scan_transcript_file(path: &Path, full: bool) -> AppResult<TranscriptMeta> {
@@ -532,6 +594,16 @@ fn scan_transcript_file(path: &Path, full: bool) -> AppResult<TranscriptMeta> {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        let header = scan_header_prefix(trimmed);
+        if is_fast_skippable_generic_line(header) {
+            if let Some(ts) = extract_prefix_created_at_ms(header) {
+                if meta.created_at_ms == 0 {
+                    meta.created_at_ms = ts;
+                }
+                meta.last_event_ms = ts;
+            }
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
@@ -1864,5 +1936,67 @@ mod tests {
         assert_eq!(meta.originator.as_deref(), Some("Antigravity CLI"));
         assert_eq!(meta.model_provider.as_deref(), Some("gemini-4-neon-xhigh"));
         assert_eq!(meta.source.as_deref(), Some("transcript_full.jsonl"));
+    }
+
+    #[test]
+    fn skips_large_generic_lines_and_keeps_full_stats_scan() {
+        let tmp = TestDir::new("large-generic-stats");
+        let cli_dir = tmp.path().join("antigravity-cli");
+        let app_dir = tmp.path().join("antigravity");
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let huge_output = "x".repeat(256 * 1024);
+        let transcript = cli_dir
+            .join("brain")
+            .join(id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let lines = [
+            serde_json::to_string(&json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-27T01:00:00Z",
+                "content": "<USER_REQUEST>\nfast path\n</USER_REQUEST>"
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "created_at": "2026-11-27T01:00:01Z",
+                "content": huge_output
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-27T01:00:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 120,
+                "cache_read_tokens": 30,
+                "output_tokens": 50,
+                "content": "done"
+            }))
+            .unwrap(),
+        ];
+        fs::write(&transcript, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanned = scan_transcript_file(&transcript, true).unwrap();
+        assert_eq!(scanned.first_user_message, "fast path");
+        assert_eq!(scanned.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(scanned.tokens_used, 200);
+        assert_eq!(
+            scanned.created_at_ms,
+            parse_timestamp_ms("2026-11-27T01:00:00Z").unwrap()
+        );
+        assert_eq!(
+            scanned.last_event_ms,
+            parse_timestamp_ms("2026-11-27T01:00:05Z").unwrap()
+        );
+
+        let stats_list = list_sessions_for_stats(&cli_dir, &app_dir).unwrap();
+        assert_eq!(stats_list.len(), 1);
+        assert_eq!(stats_list[0].tokens_used, 200);
+        assert_eq!(stats_list[0].model.as_deref(), Some("gemini-4-neon-xhigh"));
     }
 }

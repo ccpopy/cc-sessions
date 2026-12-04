@@ -24,7 +24,7 @@ fn load_sessions(provider: &str, dirs: &ProviderDirs) -> AppResult<Vec<SessionSu
         "cursor" => {
             crate::cursor_sessions::list_sessions(&dirs.cursor_path(), &dirs.cursor_agent_path())
         }
-        "antigravity" => crate::antigravity_sessions::list_sessions(
+        "antigravity" => crate::antigravity_sessions::list_sessions_for_stats(
             &dirs.antigravity_path(),
             &dirs.antigravity_app_path(),
         ),
@@ -52,7 +52,7 @@ fn load_sessions(provider: &str, dirs: &ProviderDirs) -> AppResult<Vec<SessionSu
             if crate::antigravity_sessions::has_store_data(&antigravity)
                 || crate::antigravity_sessions::has_store_data(&antigravity_app)
             {
-                out.extend(crate::antigravity_sessions::list_sessions(
+                out.extend(crate::antigravity_sessions::list_sessions_for_stats(
                     &antigravity,
                     &antigravity_app,
                 )?);
