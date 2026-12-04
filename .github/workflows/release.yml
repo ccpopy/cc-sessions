@@ -30,7 +30,11 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --json isDraft > draft.json; then
             node -e 'if (!JSON.parse(require("fs").readFileSync("draft.json")).isDraft) throw new Error("Release is already public")'
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "CC Sessions $GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA"
+            if [ -f ".github/release-notes/$GITHUB_REF_NAME.md" ]; then
+              gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "CC Sessions $GITHUB_REF_NAME" --notes-file ".github/release-notes/$GITHUB_REF_NAME.md" --target "$GITHUB_SHA"
+            else
+              gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "CC Sessions $GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA"
+            fi
           fi
 
   build:

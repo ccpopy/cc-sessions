@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const platforms = ["windows", "linux", "macos-arm64", "macos-intel"];
@@ -31,6 +31,14 @@ export function validateRelease({ needs, sha, tagSha, version, proofs, assets, d
   }
 }
 
+export function buildPublishArgs(tag, notesFile) {
+  const args = ["release", "edit", tag, "--draft=false", "--prerelease=false", "--verify-tag"];
+  if (notesFile) {
+    args.push("--notes-file", notesFile);
+  }
+  return args;
+}
+
 // The only publish command in the workflow is executed after these checks succeed.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const tag = process.env.GITHUB_REF_NAME;
@@ -41,5 +49,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   validateRelease({ needs: JSON.parse(process.env.RELEASE_NEEDS), sha,
     tagSha: execFileSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8" }).trim(),
     version: tag.slice(1), proofs, assets: release.assets, draft: release.isDraft });
-  gh("release", "edit", tag, "--draft=false", "--prerelease=false", "--verify-tag");
+  const candidateNotes = `.github/release-notes/${tag}.md`;
+  const notesFile = existsSync(candidateNotes) ? candidateNotes : null;
+  gh(...buildPublishArgs(tag, notesFile));
 }

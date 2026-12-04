@@ -253,7 +253,7 @@ chmod +x cc-sessions
 | 清理 Cursor 数据库残留 | `cc-sessions repair cursor-residue --prune --kinds orphan_records,orphan_blobs --dry-run` |
 | 启动本地 Web UI | `cc-sessions webui --host 127.0.0.1 --port 17888` |
 
-CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--claude-dir`、`--opencode-dir`、`--cursor-dir` 或 `--antigravity-dir`。
+CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--codex-sqlite-dir`、`--claude-dir`、`--opencode-dir`、`--cursor-dir` 或 `--antigravity-dir`。
 
 清理 Cursor 残留时，`--kinds` 必须自己写明要清哪几类，去掉 `--dry-run` 才会真正执行。可选类别是 `empty_sessions`、`orphan_records`、`orphan_blobs`、`orphan_subagents`、`missing_project`，后两类会丢对话。Cursor 的会话没有单独的文件路径，`convert` 和 `preview` 需要的定位符可以用 `cc-sessions --provider cursor --json list` 从 `rollout_path` 字段取。
 
@@ -271,7 +271,7 @@ cc-sessions --codex-dir "\\wsl.localhost\Ubuntu\home\me\.codex" list
 
 `--codex-dir` 始终填写 Codex 数据根目录（例如 `~/.codex`），不要因为数据库在 `~/.codex/sqlite/state_5.sqlite` 就改填 `~/.codex/sqlite`。会话文件、`config.toml` 和索引仍从数据根目录读取。
 
-数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；如果两处都有 `state_5.sqlite`，会提示先确认实际位置，不会猜测、移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
+数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME` 或 CC Sessions 设置/命令行传入的 `--codex-sqlite-dir`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；若非 WSL 本地目录下同时存在活跃的根目录数据库和长期未使用的旧 `sqlite/` 副本，会自动优先使用较新的根目录数据库并给出可切换/关闭的提示条；若仍无法区分或属于 WSL 路径，界面会直接列出候选数据库供一键选择（保存在 CC Sessions 自身设置中，无需改动 `config.toml`），也支持在 `config.toml` 中设置 `sqlite_home`。不会自动移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
 
 Windows 可通过上述 WSL UNC 路径浏览数据，但服务商迁移和原生会话分支需要在同一个 WSL 发行版里运行 Linux 版 CC Sessions 与 Linux 版 Codex。Windows 版不会调用本机 Codex 去恢复 Linux 工作目录。若 WSL 中没有可运行的 `codex`，需先准备 Linux 版 Codex CLI 并确保 `codex --version` 正常，然后运行：
 

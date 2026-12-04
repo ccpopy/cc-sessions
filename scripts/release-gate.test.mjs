@@ -31,7 +31,7 @@ test('default CI covers stores, hooks, UI, CLI and the pinned native contract', 
   assert.match(pkg.scripts['test:frontend'], /scripts\/\*\.test\.mjs/);
 });
 
-import { platforms, validateRelease } from './release-gate.mjs';
+import { buildPublishArgs, platforms, validateRelease } from './release-gate.mjs';
 const validGate = () => {
   const version = '0.6.9';
   return { needs: { verify: { result: 'success' }, build: { result: 'success' } }, sha: 'abc123', tagSha: 'abc123', version, draft: true,
@@ -75,4 +75,14 @@ test('publish gate requires both macOS GUI ZIPs and original tarballs with nonze
     empty.assets.find((asset) => asset.name === name).size = 0;
     assert.throws(() => validateRelease(empty), /Missing release asset/);
   }
+});
+test('buildPublishArgs preserves custom release notes file when provided', () => {
+  assert.deepEqual(
+    buildPublishArgs('v0.7.7', null),
+    ['release', 'edit', 'v0.7.7', '--draft=false', '--prerelease=false', '--verify-tag'],
+  );
+  assert.deepEqual(
+    buildPublishArgs('v0.7.7', '.github/release-notes/v0.7.7.md'),
+    ['release', 'edit', 'v0.7.7', '--draft=false', '--prerelease=false', '--verify-tag', '--notes-file', '.github/release-notes/v0.7.7.md'],
+  );
 });
