@@ -29,6 +29,8 @@ pub struct Settings {
     pub cursor_dir: String,
     #[serde(default = "default_antigravity_dir")]
     pub antigravity_dir: String,
+    #[serde(default)]
+    pub codex_sqlite_dir: String,
     pub backup_dir: String,
     #[serde(default = "default_open_cmd")]
     pub open_command: String,
@@ -89,6 +91,7 @@ impl Default for Settings {
             opencode_dir: opencode.to_string_lossy().into_owned(),
             cursor_dir: cursor.to_string_lossy().into_owned(),
             antigravity_dir: antigravity.to_string_lossy().into_owned(),
+            codex_sqlite_dir: String::new(),
             backup_dir: backup.to_string_lossy().into_owned(),
             open_command: "auto".into(),
             refresh_interval_ms: 5000,
@@ -195,6 +198,24 @@ pub struct DirValidation {
     pub has_state_db: bool,
     pub has_sessions: bool,
     pub threads_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CodexSqliteCandidate {
+    pub dir: String,
+    pub db_path: String,
+    pub modified_at: i64,
+    pub threads_count: Option<u32>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CodexSqliteStatus {
+    pub active_dir: Option<String>,
+    pub source: String,
+    pub ambiguous: bool,
+    pub dual_detected: bool,
+    pub candidates: Vec<CodexSqliteCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize)]

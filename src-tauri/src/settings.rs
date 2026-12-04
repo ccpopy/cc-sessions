@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{DirValidation, Settings, UpdateNetworkSettings};
+use crate::models::{CodexSqliteStatus, DirValidation, Settings, UpdateNetworkSettings};
 use crate::paths;
 use crate::state_db;
 
@@ -198,18 +198,34 @@ fn sync_settings_parent(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn sync_codex_sqlite_override(settings: &Settings) {
+    let codex_dir = settings.codex_dir.trim();
+    if codex_dir.is_empty() {
+        return;
+    }
+    let sqlite = settings.codex_sqlite_dir.trim();
+    paths::set_codex_sqlite_override(
+        Path::new(codex_dir),
+        (!sqlite.is_empty()).then(|| Path::new(sqlite)),
+    );
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn get_settings(app: tauri::AppHandle) -> AppResult<Settings> {
     let file = config_file(&app)?;
-    read_settings_file(&file)
+    let settings = read_settings_file(&file)?;
+    sync_codex_sqlite_override(&settings);
+    Ok(settings)
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn save_settings(app: tauri::AppHandle, settings: Settings) -> AppResult<()> {
     let file = config_file(&app)?;
-    write_settings_file(&file, &settings)
+    write_settings_file(&file, &settings)?;
+    sync_codex_sqlite_override(&settings);
+    Ok(())
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -245,11 +261,19 @@ pub fn default_antigravity_dir() -> String {
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub fn validate_codex_dir(path: String) -> AppResult<DirValidation> {
+pub fn validate_codex_dir(path: String, sqlite_dir: Option<String>) -> AppResult<DirValidation> {
     let p = PathBuf::from(&path);
-    let (exists, has_state, has_sessions) = paths::validate_codex_dir(&p)?;
+    let sqlite_ref = sqlite_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (exists, has_state, has_sessions) = paths::validate_codex_dir_with_sqlite(&p, sqlite_ref)?;
     let threads_count = if has_state {
-        state_db::count_threads(&p).unwrap_or(0)
+        paths::inspect_codex_sqlite_status(&p, sqlite_ref)?
+            .active_dir
+            .map(|dir| PathBuf::from(dir).join("state_5.sqlite"))
+            .and_then(|db_path| state_db::count_threads_at(&db_path).ok())
+            .unwrap_or(0)
     } else {
         0
     };
@@ -259,6 +283,19 @@ pub fn validate_codex_dir(path: String) -> AppResult<DirValidation> {
         has_sessions,
         threads_count,
     })
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn inspect_codex_sqlite_status(
+    path: String,
+    sqlite_dir: Option<String>,
+) -> AppResult<CodexSqliteStatus> {
+    let p = PathBuf::from(&path);
+    let sqlite_ref = sqlite_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    paths::inspect_codex_sqlite_status(&p, sqlite_ref)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

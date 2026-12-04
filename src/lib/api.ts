@@ -54,6 +54,7 @@ export type UpdateNetworkSettings = {
 
 export type Settings = {
   codex_dir: string;
+  codex_sqlite_dir: string;
   claude_dir: string;
   opencode_dir: string;
   cursor_dir: string;
@@ -72,6 +73,22 @@ export type DirValidation = {
   has_state_db: boolean;
   has_sessions: boolean;
   threads_count: number;
+};
+
+export type CodexSqliteCandidate = {
+  dir: string;
+  db_path: string;
+  modified_at: number;
+  threads_count: number | null;
+  active: boolean;
+};
+
+export type CodexSqliteStatus = {
+  active_dir: string | null;
+  source: string;
+  ambiguous: boolean;
+  dual_detected: boolean;
+  candidates: CodexSqliteCandidate[];
 };
 
 export type CursorResidueSample = {
@@ -1088,7 +1105,16 @@ export const api = {
   defaultOpenCodeDir: () => invokeCommand<string>("default_opencode_dir"),
   defaultCursorDir: () => invokeCommand<string>("default_cursor_dir"),
   defaultAntigravityDir: () => invokeCommand<string>("default_antigravity_dir"),
-  validateCodexDir: (path: string) => invokeCommand<DirValidation>("validate_codex_dir", { path }),
+  validateCodexDir: (path: string, sqliteDir?: string) =>
+    invokeCommand<DirValidation>("validate_codex_dir", {
+      path,
+      sqliteDir: sqliteDir?.trim() ? sqliteDir.trim() : undefined,
+    }),
+  inspectCodexSqliteStatus: (path: string, sqliteDir?: string) =>
+    invokeCommand<CodexSqliteStatus>("inspect_codex_sqlite_status", {
+      path,
+      sqliteDir: sqliteDir?.trim() ? sqliteDir.trim() : undefined,
+    }),
   validateClaudeDir: (path: string) => invokeCommand<DirValidation>("validate_claude_dir", { path }),
   validateOpenCodeDir: (path: string) => invokeCommand<DirValidation>("validate_opencode_dir", { path }),
   validateCursorDir: (path: string) => invokeCommand<DirValidation>("validate_cursor_dir", { path }),

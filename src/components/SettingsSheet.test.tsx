@@ -19,7 +19,7 @@ const { useSettings } = await import("../stores/settings");
 import type { AppUpdateInfo, Settings } from "../lib/api";
 
 const initial: Settings = {
-  codex_dir: "codex", claude_dir: "claude", opencode_dir: "opencode", cursor_dir: "cursor", antigravity_dir: "antigravity",
+  codex_dir: "codex", codex_sqlite_dir: "", claude_dir: "claude", opencode_dir: "opencode", cursor_dir: "cursor", antigravity_dir: "antigravity",
   backup_dir: "backup", open_command: "", refresh_interval_ms: 1000,
   preview_only_messages: true, preview_collapse_process: true,
   update_network: { proxy_url: "", download_mirror: "" },
@@ -46,6 +46,13 @@ async function mount(t: TestContext, desktop = true, settings = initial) {
   ] as const) {
     t.mock.method(api, name, async () => ({ valid: true, has_state_db: true, has_sessions: true, threads_count: 0 }));
   }
+  t.mock.method(api, "inspectCodexSqliteStatus", async () => ({
+    active_dir: null,
+    source: "auto_root",
+    ambiguous: false,
+    dual_detected: false,
+    candidates: [],
+  }));
   const root = createRoot(document.getElementById("root")!);
   await act(async () => {
     root.render(<TooltipProvider><SettingsSheet trigger={<button>打开设置</button>} /></TooltipProvider>);

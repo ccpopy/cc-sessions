@@ -41,6 +41,8 @@ pub struct WebuiConfig {
     pub cursor_dir_explicit: bool,
     pub antigravity_dir: String,
     pub antigravity_dir_explicit: bool,
+    pub codex_sqlite_dir: String,
+    pub codex_sqlite_dir_explicit: bool,
 }
 
 struct WebuiState {
@@ -77,15 +79,20 @@ pub fn run(config: WebuiConfig) -> AppResult<()> {
     if !settings_exists || config.antigravity_dir_explicit {
         initial_settings.antigravity_dir = config.antigravity_dir;
     }
+    if !settings_exists || config.codex_sqlite_dir_explicit {
+        initial_settings.codex_sqlite_dir = config.codex_sqlite_dir;
+    }
     if !settings_exists
         || config.codex_dir_explicit
         || config.claude_dir_explicit
         || config.opencode_dir_explicit
         || config.cursor_dir_explicit
         || config.antigravity_dir_explicit
+        || config.codex_sqlite_dir_explicit
     {
         settings::write_settings_file(&settings_file, &initial_settings)?;
     }
+    settings::sync_codex_sqlite_override(&initial_settings);
 
     let state = Arc::new(WebuiState {
         settings: Mutex::new(initial_settings),
@@ -238,15 +245,21 @@ fn dispatch_invoke(state: &WebuiState, command: &str, args: Value) -> AppResult<
             let next: Settings = arg(&args, "settings")?;
             let mut settings = state.settings.lock().unwrap_or_else(|err| err.into_inner());
             settings::write_settings_file(&state.settings_file, &next)?;
+            settings::sync_codex_sqlite_override(&next);
             *settings = next;
             to_value(())
         }
         "default_codex_dir" => to_value(settings::default_codex_dir()),
         "default_claude_dir" => to_value(settings::default_claude_dir()),
         "default_opencode_dir" => to_value(settings::default_opencode_dir()),
-        "validate_codex_dir" => {
-            to_result_value(settings::validate_codex_dir(string_arg(&args, "path")?))
-        }
+        "validate_codex_dir" => to_result_value(settings::validate_codex_dir(
+            string_arg(&args, "path")?,
+            opt_string_arg(&args, "sqliteDir")?,
+        )),
+        "inspect_codex_sqlite_status" => to_result_value(settings::inspect_codex_sqlite_status(
+            string_arg(&args, "path")?,
+            opt_string_arg(&args, "sqliteDir")?,
+        )),
         "validate_claude_dir" => {
             to_result_value(settings::validate_claude_dir(string_arg(&args, "path")?))
         }

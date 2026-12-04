@@ -53,6 +53,10 @@ pub(crate) fn open_ro_db(codex_dir: &Path, db_name: &str) -> AppResult<ReadOnlyC
         "logs_2.sqlite" => paths::logs_db_path(codex_dir)?,
         _ => paths::codex_sqlite_dir(codex_dir)?.join(db_name),
     };
+    open_ro_at(source, db_name)
+}
+
+pub(crate) fn open_ro_at(source: PathBuf, db_name: &str) -> AppResult<ReadOnlyConnection> {
     let (db_path, snapshot) = if paths::is_wsl_unc_path(&source) {
         snapshot_sqlite_db(
             source
@@ -75,6 +79,16 @@ pub(crate) fn open_ro_db(codex_dir: &Path, db_name: &str) -> AppResult<ReadOnlyC
 
 pub fn count_threads(codex_dir: &Path) -> AppResult<u32> {
     let conn = open_ro(codex_dir)?;
+    let n: u32 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
+    Ok(n)
+}
+
+pub fn count_threads_at(db_path: &Path) -> AppResult<u32> {
+    let db_name = db_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state_5.sqlite");
+    let conn = open_ro_at(db_path.to_path_buf(), db_name)?;
     let n: u32 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
     Ok(n)
 }

@@ -6,6 +6,7 @@ export function useSessions(provider: SessionProvider, query: string) {
   const settings = useSettings((s) => s.settings);
   const settingsReady = settings !== null;
   const codexDir = settings?.codex_dir ?? "";
+  const codexSqliteDir = settings?.codex_sqlite_dir ?? "";
   const claudeDir = settings?.claude_dir ?? "";
   const opencodeDir = settings?.opencode_dir ?? "";
   const cursorDir = settings?.cursor_dir ?? "";
@@ -14,6 +15,7 @@ export function useSessions(provider: SessionProvider, query: string) {
     settingsReady,
     provider,
     codexDir,
+    codexSqliteDir,
     claudeDir,
     opencodeDir,
     cursorDir,
@@ -102,7 +104,7 @@ export function useSessions(provider: SessionProvider, query: string) {
     });
     inFlight.current = { scope, requestId, promise };
     return promise;
-  }, [antigravityDir, claudeDir, codexDir, cursorDir, opencodeDir, provider, scope, settingsReady]);
+  }, [antigravityDir, claudeDir, codexDir, codexSqliteDir, cursorDir, opencodeDir, provider, scope, settingsReady]);
 
   useEffect(() => {
     requestSeq.current += 1;
@@ -212,6 +214,7 @@ export function useProjectGroups(provider: SessionProvider) {
     }
   }, [
     settings?.codex_dir,
+    settings?.codex_sqlite_dir,
     settings?.claude_dir,
     settings?.opencode_dir,
     settings?.cursor_dir,

@@ -26,8 +26,14 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api, type DirValidation, type UpdateCheckResult } from "@/lib/api";
+import {
+  api,
+  type CodexSqliteStatus,
+  type DirValidation,
+  type UpdateCheckResult,
+} from "@/lib/api";
 import { pickDirectoryPath } from "@/lib/dialog";
+import { absoluteTime } from "@/lib/format";
 import { isTauriRuntime } from "@/lib/runtime";
 import { useSettings } from "@/stores/settings";
 import { useMemoryDraft } from "@/stores/memoryDraft";
@@ -45,6 +51,7 @@ export function SettingsSheet({ trigger }: Props) {
   const load = useSettings((s) => s.load);
   const memoryDirty = useMemoryDraft((state) => state.dirty);
   const [codex, setCodex] = useState("");
+  const [codexSqliteDir, setCodexSqliteDir] = useState("");
   const [claude, setClaude] = useState("");
   const [opencode, setOpenCode] = useState("");
   const [cursor, setCursor] = useState("");
@@ -53,6 +60,7 @@ export function SettingsSheet({ trigger }: Props) {
   const [updateProxy, setUpdateProxy] = useState("");
   const [updateMirror, setUpdateMirror] = useState(DEFAULT_DOWNLOAD_MIRROR);
   const [codexValidation, setCodexValidation] = useState<DirValidation | null>(null);
+  const [codexSqliteStatus, setCodexSqliteStatus] = useState<CodexSqliteStatus | null>(null);
   const [claudeValidation, setClaudeValidation] = useState<DirValidation | null>(null);
   const [opencodeValidation, setOpenCodeValidation] = useState<DirValidation | null>(null);
   const [cursorValidation, setCursorValidation] = useState<DirValidation | null>(null);
@@ -67,6 +75,7 @@ export function SettingsSheet({ trigger }: Props) {
   useEffect(() => {
     if (!settings) return;
     setCodex(settings.codex_dir);
+    setCodexSqliteDir(settings.codex_sqlite_dir ?? "");
     setClaude(settings.claude_dir);
     setOpenCode(settings.opencode_dir);
     setCursor(settings.cursor_dir);
@@ -89,17 +98,30 @@ export function SettingsSheet({ trigger }: Props) {
   }, []);
 
   useEffect(() => {
-    if (!codex) return;
+    if (!codex) {
+      setCodexValidation(null);
+      setCodexSqliteStatus(null);
+      return;
+    }
+    let cancelled = false;
     const id = window.setTimeout(async () => {
-      try {
-        const v = await api.validateCodexDir(codex);
-        setCodexValidation(v);
-      } catch {
-        setCodexValidation(null);
-      }
+      const [validationResult, statusResult] = await Promise.allSettled([
+        api.validateCodexDir(codex, codexSqliteDir),
+        api.inspectCodexSqliteStatus(codex, codexSqliteDir),
+      ]);
+      if (cancelled) return;
+      setCodexValidation(
+        validationResult.status === "fulfilled" ? validationResult.value : null,
+      );
+      setCodexSqliteStatus(
+        statusResult.status === "fulfilled" ? statusResult.value : null,
+      );
     }, 200);
-    return () => window.clearTimeout(id);
-  }, [codex]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [codex, codexSqliteDir]);
 
   useEffect(() => {
     if (!claude) return;
@@ -157,6 +179,7 @@ export function SettingsSheet({ trigger }: Props) {
 
   const restoreCodexDefault = async () => {
     setCodex(await api.defaultCodexDir());
+    setCodexSqliteDir("");
   };
 
   const restoreClaudeDefault = async () => {
@@ -178,6 +201,7 @@ export function SettingsSheet({ trigger }: Props) {
   const persistSettings = async () => {
     await save({
       codex_dir: codex,
+      codex_sqlite_dir: codexSqliteDir.trim(),
       claude_dir: claude,
       opencode_dir: opencode,
       cursor_dir: cursor,
@@ -274,8 +298,99 @@ export function SettingsSheet({ trigger }: Props) {
             onPick={() => pick(setCodex, codex)}
             onRestoreDefault={restoreCodexDefault}
           >
-            <ValidationBadge v={codexValidation} provider="codex" />
+            {codexValidation === null && codexSqliteStatus?.ambiguous ? (
+              <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="h-3 w-3" />
+                检测到多个 state_5.sqlite · 请在下方选择数据库
+              </Badge>
+            ) : (
+              <ValidationBadge v={codexValidation} provider="codex" />
+            )}
           </DirField>
+
+          {(codexSqliteStatus?.dual_detected || codexSqliteDir.trim().length > 0) && (
+            <div className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Codex SQLite 数据库位置（可选）</span>
+                {codexSqliteDir.trim() && (
+                  <button
+                    type="button"
+                    className="text-muted-foreground underline hover:text-foreground"
+                    onClick={() => setCodexSqliteDir("")}
+                  >
+                    恢复自动识别
+                  </button>
+                )}
+              </div>
+              {codexSqliteStatus && codexSqliteStatus.candidates.length > 0 && (
+                <div className="space-y-1.5">
+                  {codexSqliteStatus.candidates.map((candidate) => {
+                    const selected =
+                      codexSqliteDir.trim()
+                        ? codexSqliteDir.trim().toLowerCase() === candidate.dir.toLowerCase()
+                        : candidate.active;
+                    const isNested =
+                      candidate.dir.toLowerCase().endsWith("\\sqlite") ||
+                      candidate.dir.toLowerCase().endsWith("/sqlite");
+                    return (
+                      <button
+                        key={candidate.db_path}
+                        type="button"
+                        onClick={() => setCodexSqliteDir(candidate.dir)}
+                        className={`flex w-full items-start justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors ${
+                          selected
+                            ? "border-emerald-500/50 bg-emerald-500/10"
+                            : "border-border bg-background hover:bg-muted/40"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5 font-medium">
+                            <span>{isNested ? "sqlite/ 子目录" : "根目录"}</span>
+                            {selected && (
+                              <Badge variant="outline" className="h-4 border-emerald-500/40 px-1 text-[10px] text-emerald-600 dark:text-emerald-400">
+                                当前选择
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[10.5px] text-muted-foreground" title={candidate.db_path}>
+                            {candidate.db_path}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right text-[10.5px] text-muted-foreground">
+                          <div>{candidate.threads_count !== null ? `${candidate.threads_count} 条` : "读取失败"}</div>
+                          <div>{candidate.modified_at > 0 ? absoluteTime(candidate.modified_at) : "—"}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="flex gap-2">
+                <Input
+                  value={codexSqliteDir}
+                  onChange={(e) => setCodexSqliteDir(e.target.value)}
+                  placeholder="留空自动识别（检测到双库冲突时可在此指定）"
+                  aria-label="Codex SQLite 目录"
+                  className="h-8 font-mono text-xs"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  className="h-8 w-8 shrink-0"
+                  onClick={() => pick(setCodexSqliteDir, codexSqliteDir || codex)}
+                  aria-label="浏览 Codex SQLite 目录"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+              {codexSqliteStatus && (codexSqliteStatus.source === "config" || codexSqliteStatus.source === "env") && (
+                <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                  当前由 {codexSqliteStatus.source === "config" ? "config.toml (sqlite_home)" : "环境变量 CODEX_SQLITE_HOME"} 优先决定。
+                </div>
+              )}
+            </div>
+          )}
 
           <Separator />
 

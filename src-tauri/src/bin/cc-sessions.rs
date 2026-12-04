@@ -68,6 +68,8 @@ struct CliContext {
     cursor_dir_explicit: bool,
     antigravity_dir: String,
     antigravity_dir_explicit: bool,
+    codex_sqlite_dir: String,
+    codex_sqlite_dir_explicit: bool,
     family_lock: family::FamilyLock,
 }
 
@@ -147,11 +149,20 @@ fn run_cli() -> CliResult<()> {
             .to_string_lossy()
             .into_owned()
     });
+    let codex_sqlite_dir_arg = take_value(&mut args, "--codex-sqlite-dir")?;
+    let codex_sqlite_dir_explicit = codex_sqlite_dir_arg.is_some();
+    let codex_sqlite_dir = codex_sqlite_dir_arg.unwrap_or_default();
 
     if help {
         print_help();
         return Ok(());
     }
+
+    let trimmed_sqlite = codex_sqlite_dir.trim();
+    paths::set_codex_sqlite_override(
+        Path::new(&codex_dir),
+        (!trimmed_sqlite.is_empty()).then(|| Path::new(trimmed_sqlite)),
+    );
 
     let ctx = CliContext {
         json,
@@ -166,6 +177,8 @@ fn run_cli() -> CliResult<()> {
         cursor_dir_explicit,
         antigravity_dir,
         antigravity_dir_explicit,
+        codex_sqlite_dir,
+        codex_sqlite_dir_explicit,
         family_lock: family::FamilyLock::default(),
     };
 
@@ -228,6 +241,7 @@ fn print_help() {
   --json                    输出 JSON
   --provider <codex|claude|opencode|cursor|antigravity|all>  会话、统计与 webui 使用的 provider
   --codex-dir <路径>         默认读取 ~/.codex
+  --codex-sqlite-dir <路径>  覆盖 Codex SQLite 数据库目录（默认自动识别）
   --claude-dir <路径>        默认读取 ~/.claude
   --opencode-dir <路径>      默认读取 ~/.local/share/opencode
   --cursor-dir <路径>        Cursor 用户数据目录，默认 <配置目录>/Cursor/User
@@ -392,6 +406,8 @@ fn cmd_webui(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
         cursor_dir_explicit: ctx.cursor_dir_explicit,
         antigravity_dir: ctx.antigravity_dir.clone(),
         antigravity_dir_explicit: ctx.antigravity_dir_explicit,
+        codex_sqlite_dir: ctx.codex_sqlite_dir.clone(),
+        codex_sqlite_dir_explicit: ctx.codex_sqlite_dir_explicit,
     })?;
     Ok(())
 }
@@ -1529,6 +1545,7 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
             let defaults = Settings::default();
             output(ctx, &defaults, |settings| {
                 println!("codex_dir\t{}", settings.codex_dir);
+                println!("codex_sqlite_dir\t{}", settings.codex_sqlite_dir);
                 println!("claude_dir\t{}", settings.claude_dir);
                 println!("opencode_dir\t{}", settings.opencode_dir);
                 println!("cursor_dir\t{}", settings.cursor_dir);
@@ -1543,6 +1560,7 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
             let settings = settings::read_settings_file(Path::new(&file))?;
             output(ctx, &settings, |settings| {
                 println!("codex_dir\t{}", settings.codex_dir);
+                println!("codex_sqlite_dir\t{}", settings.codex_sqlite_dir);
                 println!("claude_dir\t{}", settings.claude_dir);
                 println!("opencode_dir\t{}", settings.opencode_dir);
                 println!("cursor_dir\t{}", settings.cursor_dir);
@@ -1553,7 +1571,9 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
         }
         "validate" => {
             ensure_no_args(&args)?;
-            let codex = settings::validate_codex_dir(ctx.codex_dir.clone())?;
+            let codex_sqlite =
+                (!ctx.codex_sqlite_dir.trim().is_empty()).then(|| ctx.codex_sqlite_dir.clone());
+            let codex = settings::validate_codex_dir(ctx.codex_dir.clone(), codex_sqlite)?;
             let claude = settings::validate_claude_dir(ctx.claude_dir.clone())?;
             let opencode = settings::validate_opencode_dir(ctx.opencode_dir.clone())?;
             let cursor = settings::validate_cursor_dir(ctx.cursor_dir.clone())?;
@@ -2016,6 +2036,8 @@ mod tests {
             cursor_dir_explicit: false,
             antigravity_dir: "antigravity".into(),
             antigravity_dir_explicit: false,
+            codex_sqlite_dir: String::new(),
+            codex_sqlite_dir_explicit: false,
             family_lock: family::FamilyLock::default(),
         }
     }

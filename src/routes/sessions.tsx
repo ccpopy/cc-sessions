@@ -45,6 +45,7 @@ import {
   api,
   type ArchiveLedgerEntry,
   type ArchiveOrigin,
+  type CodexSqliteStatus,
   type ContentSearchMatch,
   type DeleteResult,
   type FamilyOverlay,
@@ -52,7 +53,7 @@ import {
   type SessionProvider,
   type SessionSummary,
 } from "@/lib/api";
-import { humanBytes } from "@/lib/format";
+import { absoluteTime, humanBytes } from "@/lib/format";
 import { basename } from "@/lib/cwd";
 import { sessionIdentity } from "@/lib/sessionIdentity";
 import { providerLabel } from "@/lib/providerTheme";
@@ -81,6 +82,7 @@ const archiveOriginFilters: { key: ArchivedOriginGroupKey | "all"; label: string
 export default function SessionsRoute({ provider = "codex" }: { provider?: SessionProvider }) {
   const navigate = useNavigate();
   const settings = useSettings((s) => s.settings);
+  const saveSettings = useSettings((s) => s.save);
   const query = useView((s) => s.query);
   const { sessions, allSessions, loading, error, refresh } = useSessions(provider, query);
   const isCodex = provider === "codex";
@@ -133,6 +135,9 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
   const [providerSyncPlan, setProviderSyncPlan] = useState<string[]>([]);
   const [currentProvider, setCurrentProvider] = useState<string | null>(null);
   const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
+  const [codexSqliteStatus, setCodexSqliteStatus] = useState<CodexSqliteStatus | null>(null);
+  const [dismissedDualSqliteNotice, setDismissedDualSqliteNotice] = useState(false);
+  const [selectingSqliteDir, setSelectingSqliteDir] = useState(false);
   const [providerSyncProgress, setProviderSyncProgress] = useState<ProviderSyncStatus | null>(null);
   const [familySheetId, setFamilySheetId] = useState<string | null>(null);
   // 归档来源 ledger：归档视图按来源分组的前置数据；读取失败时回退 family 字段，
@@ -160,10 +165,15 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     providerSyncState.batchActive || providerSyncState.sessionIds.size > 0;
   const showHiddenRecords = useMemo(() => isExplicitHiddenRecordQuery(query), [query]);
   const hasActiveVisibilityFilter = showSubagentSessions || (supportsArchiveView && showArchivedSessions);
-  const overlayScope = JSON.stringify([provider, settings?.codex_dir ?? ""]);
+  const overlayScope = JSON.stringify([
+    provider,
+    settings?.codex_dir ?? "",
+    settings?.codex_sqlite_dir ?? "",
+  ]);
   const refreshScope = JSON.stringify([
     provider,
     settings?.codex_dir ?? "",
+    settings?.codex_sqlite_dir ?? "",
     settings?.claude_dir ?? "",
     settings?.opencode_dir ?? "",
     settings?.cursor_dir ?? "",
@@ -282,6 +292,29 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     void refreshOverlay();
   }, [refreshOverlay]);
 
+  useEffect(() => {
+    setDismissedDualSqliteNotice(false);
+  }, [settings?.codex_dir, settings?.codex_sqlite_dir]);
+
+  useEffect(() => {
+    if (!isCodex || !settings?.codex_dir) {
+      setCodexSqliteStatus(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .inspectCodexSqliteStatus(settings.codex_dir, settings.codex_sqlite_dir)
+      .then((status) => {
+        if (!cancelled) setCodexSqliteStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setCodexSqliteStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isCodex, settings?.codex_dir, settings?.codex_sqlite_dir, error, maintenanceError]);
+
   const refreshAll = useCallback((afterMutation = false): Promise<void> => {
     if (afterMutation) return Promise.all([refresh({ afterMutation: true }), refreshOverlay(true)]).then(() => {});
     const active = refreshAllFlight.current;
@@ -303,6 +336,25 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     refreshAllFlight.current = { scope: refreshScope, requestId, promise };
     return promise;
   }, [refresh, refreshOverlay, refreshScope]);
+
+  const selectCodexSqliteDir = useCallback(
+    async (dir: string) => {
+      if (selectingSqliteDir) return;
+      setSelectingSqliteDir(true);
+      try {
+        await saveSettings({ codex_sqlite_dir: dir });
+        toast.success(dir ? "已切换 Codex 数据库目录" : "已恢复 Codex 数据库自动识别");
+        await refreshAll(true);
+      } catch (err) {
+        toast.error("切换 Codex 数据库失败", {
+          description: String((err as Error)?.message ?? err),
+        });
+      } finally {
+        setSelectingSqliteDir(false);
+      }
+    },
+    [refreshAll, saveSettings, selectingSqliteDir],
+  );
 
   useEffect(() => {
     // Codex 通常在另一个窗口持续写入会话；用户切回列表时单次刷新。
@@ -756,7 +808,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
         </div>
       )}
 
-      {isCodex && maintenanceError && (
+      {isCodex && maintenanceError && !(error && codexSqliteStatus?.ambiguous) && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-800 dark:text-amber-300">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 break-words">
@@ -764,6 +816,63 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
           </span>
         </div>
       )}
+
+      {isCodex &&
+        !error &&
+        codexSqliteStatus?.dual_detected &&
+        codexSqliteStatus.source === "auto_default_root" &&
+        !dismissedDualSqliteNotice && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">
+              检测到 <code>sqlite/</code> 子目录存在旧版 <code>state_5.sqlite</code>，已自动使用较新的根目录数据库。
+              {codexSqliteStatus.candidates.length >= 2 && (
+                <>
+                  {" "}
+                  （根目录：
+                  {codexSqliteStatus.candidates.find((c) => !isNestedSqliteDir(c.dir))?.threads_count ?? "?"} 条 /{" "}
+                  <code>sqlite/</code>：
+                  {codexSqliteStatus.candidates.find((c) => isNestedSqliteDir(c.dir))?.threads_count ?? "?"} 条）
+                </>
+              )}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {codexSqliteStatus.candidates
+                .filter((c) => !c.active)
+                .map((c) => (
+                  <Button
+                    key={c.db_path}
+                    size="sm"
+                    variant="outline"
+                    disabled={selectingSqliteDir}
+                    onClick={() => void selectCodexSqliteDir(c.dir)}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    改用 {isNestedSqliteDir(c.dir) ? "sqlite/" : "根目录"}
+                  </Button>
+                ))}
+              {codexSqliteStatus.active_dir && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={selectingSqliteDir}
+                  onClick={() => void selectCodexSqliteDir(codexSqliteStatus.active_dir!)}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  固定根目录
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setDismissedDualSqliteNotice(true)}
+                className="h-6 px-2 text-[11px]"
+              >
+                关闭提示
+              </Button>
+            </div>
+          </div>
+        )}
 
       {backupIndexError && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-800 dark:text-amber-300">
@@ -828,7 +937,59 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
       )}
 
       <ScrollArea className="flex-1" viewportRef={sessionScrollRef}>
-        {error ? (
+        {error && isCodex && codexSqliteStatus?.ambiguous && codexSqliteStatus.candidates.length > 0 ? (
+          <div className="mx-auto my-12 max-w-xl px-6">
+            <div className="space-y-4 rounded-lg border border-amber-500/40 bg-card p-6 shadow-sm">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold text-foreground">
+                    检测到多个 Codex 数据库（state_5.sqlite）
+                  </h2>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    当前无法自动判断哪一个是你正在使用的主库。请直接选择下面要读取的数据库（写入设置后仅在 CC Sessions 内生效，也可以在 Codex 的 <code>config.toml</code> 中设置 <code>sqlite_home</code>）。
+                  </p>
+                </div>
+              </div>
+              <div className="space-y-2">
+                {codexSqliteStatus.candidates.map((candidate) => {
+                  const isNested = isNestedSqliteDir(candidate.dir);
+                  return (
+                    <div
+                      key={candidate.db_path}
+                      className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 p-3 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2 font-medium text-foreground">
+                          <span>{isNested ? "sqlite/ 子目录数据库" : "根目录数据库"}</span>
+                          <span className="text-muted-foreground">
+                            {candidate.threads_count !== null ? `${candidate.threads_count} 条会话` : "无法读取会话数"}
+                          </span>
+                          <span className="text-muted-foreground">
+                            · 更新于 {candidate.modified_at > 0 ? absoluteTime(candidate.modified_at) : "—"}
+                          </span>
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-muted-foreground" title={candidate.db_path}>
+                          {candidate.db_path}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        disabled={selectingSqliteDir}
+                        onClick={() => void selectCodexSqliteDir(candidate.dir)}
+                      >
+                        使用此数据库
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="rounded border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+                {error}
+              </div>
+            </div>
+          </div>
+        ) : error ? (
           <EmptyState
             title="读取失败"
             description={error}
@@ -1136,6 +1297,11 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
       </DangerDialog>
     </>
   );
+}
+
+function isNestedSqliteDir(dir: string): boolean {
+  const lower = dir.toLowerCase();
+  return lower.endsWith("\\sqlite") || lower.endsWith("/sqlite");
 }
 
 function deleteResultHasMutation(result: DeleteResult): boolean {

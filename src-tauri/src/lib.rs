@@ -91,6 +91,7 @@ pub fn run() {
             settings::default_cursor_dir,
             settings::default_antigravity_dir,
             settings::validate_codex_dir,
+            settings::inspect_codex_sqlite_status,
             settings::validate_claude_dir,
             settings::validate_opencode_dir,
             settings::validate_cursor_dir,

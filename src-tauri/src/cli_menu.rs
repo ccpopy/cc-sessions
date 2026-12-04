@@ -2301,7 +2301,7 @@ fn settings_defaults() -> MenuResult<()> {
 }
 
 fn settings_validate(ctx: &MenuContext) -> MenuResult<()> {
-    let codex = settings::validate_codex_dir(ctx.codex_dir.clone()).map_err(to_string)?;
+    let codex = settings::validate_codex_dir(ctx.codex_dir.clone(), None).map_err(to_string)?;
     let claude = settings::validate_claude_dir(ctx.claude_dir.clone()).map_err(to_string)?;
     let opencode = settings::validate_opencode_dir(ctx.opencode_dir.clone()).map_err(to_string)?;
     let cursor = settings::validate_cursor_dir(ctx.cursor_dir.clone()).map_err(to_string)?;

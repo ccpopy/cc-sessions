@@ -1,6 +1,10 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use crate::error::{AppError, AppResult};
+use crate::models::{CodexSqliteCandidate, CodexSqliteStatus};
 
 /// 剥离 Windows 长路径前缀 `\\?\` 以及 UNC 变体 `\\?\UNC\`。
 /// 实测 `threads.cwd` 中大量此类前缀需要清理。
@@ -196,8 +200,18 @@ pub fn default_backup_dir() -> PathBuf {
 }
 
 pub fn validate_codex_dir(path: &Path) -> AppResult<(bool, bool, bool)> {
+    validate_codex_dir_with_sqlite(path, None)
+}
+
+pub fn validate_codex_dir_with_sqlite(
+    path: &Path,
+    sqlite_dir: Option<&str>,
+) -> AppResult<(bool, bool, bool)> {
     let exists = path.is_dir();
-    let has_state = state_db_path(path)?.is_file();
+    let env = std::env::var("CODEX_SQLITE_HOME").ok();
+    let (resolved_sqlite, _, _) =
+        resolve_codex_sqlite_dir_detailed(path, env.as_deref(), Some(sqlite_dir))?;
+    let has_state = resolved_sqlite.join("state_5.sqlite").is_file();
     let has_sessions = path.join("sessions").is_dir();
     Ok((exists, has_state, has_sessions))
 }
@@ -248,22 +262,112 @@ pub fn logs_db_path(codex: &Path) -> AppResult<PathBuf> {
     Ok(dir.join("logs_2.sqlite"))
 }
 
+const DUAL_SQLITE_PREFERENCE_MARGIN_SECS: i64 = 60;
+
+static CODEX_SQLITE_OVERRIDES: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
+
+fn sqlite_override_map() -> &'static RwLock<HashMap<String, PathBuf>> {
+    CODEX_SQLITE_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn normalize_override_key(codex: &Path) -> String {
+    let cleaned = strip_verbatim(&codex.to_string_lossy());
+    let mut out = if cfg!(windows) {
+        cleaned.replace('/', "\\")
+    } else {
+        cleaned
+    };
+    while out.len() > 1 && (out.ends_with('/') || out.ends_with('\\')) {
+        let bytes = out.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+    #[cfg(windows)]
+    out.make_ascii_lowercase();
+    out
+}
+
+pub fn set_codex_sqlite_override(codex_dir: &Path, sqlite_dir: Option<&Path>) {
+    if codex_dir.as_os_str().is_empty() {
+        return;
+    }
+    let key = normalize_override_key(codex_dir);
+    let resolved = sqlite_dir
+        .and_then(|dir| {
+            let text = dir.to_string_lossy();
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .and_then(|trimmed| {
+            absolute_codex_path(codex_dir, &trimmed, codex_dir)
+                .ok()
+                .or_else(|| Some(PathBuf::from(trimmed)))
+        });
+    let mut map = sqlite_override_map()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    match resolved {
+        Some(path) => {
+            map.insert(key, path);
+        }
+        None => {
+            map.remove(&key);
+        }
+    }
+}
+
+pub fn get_codex_sqlite_override(codex_dir: &Path) -> Option<PathBuf> {
+    if codex_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let key = normalize_override_key(codex_dir);
+    let map = sqlite_override_map()
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    map.get(&key).cloned()
+}
+
+fn file_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(duration.as_secs()).ok()
+}
+
+fn sqlite_effective_mtime_secs(db_path: &Path) -> Option<i64> {
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+    file_mtime_secs(db_path)
+        .into_iter()
+        .chain(file_mtime_secs(&wal_path))
+        .max()
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if normalize_override_key(a) == normalize_override_key(b) {
+        return true;
+    }
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
 /// Resolve the same SQLite directory for reads, writes, and native app-server.
 /// Explicit settings are authoritative even if the target database is missing.
-/// For app-managed WSL homes, recognize sqlite/ only when it is unambiguous.
+/// For local non-WSL homes with a stale legacy sqlite/ database, prefer the newer root
+/// database unless ambiguity remains or WSL UNC paths are used.
 pub fn codex_sqlite_dir(codex: &Path) -> AppResult<PathBuf> {
     let env = std::env::var("CODEX_SQLITE_HOME").ok();
     resolve_codex_sqlite_dir(codex, env.as_deref())
 }
 
 fn resolve_codex_sqlite_dir(codex: &Path, env: Option<&str>) -> AppResult<PathBuf> {
-    let config = read_codex_path_config(codex)?;
-    if let Some(dir) = configured_path(codex, &config, "sqlite_home")? {
-        return Ok(dir);
-    }
-    if let Some(value) = env.map(str::trim).filter(|value| !value.is_empty()) {
-        return absolute_codex_path(codex, value, &std::env::current_dir()?);
-    }
+    resolve_codex_sqlite_dir_detailed(codex, env, None).map(|(dir, _, _)| dir)
+}
+
+fn resolve_codex_sqlite_dir_detailed(
+    codex: &Path,
+    env: Option<&str>,
+    explicit_override: Option<Option<&str>>,
+) -> AppResult<(PathBuf, &'static str, bool)> {
     let root = if codex.is_absolute() || looks_like_wsl_unc_path(codex) {
         normalize_database_path(codex)?
     } else {
@@ -272,16 +376,133 @@ fn resolve_codex_sqlite_dir(codex: &Path, env: Option<&str>) -> AppResult<PathBu
     let nested = root.join("sqlite");
     let root_db = root.join("state_5.sqlite");
     let nested_db = nested.join("state_5.sqlite");
-    match (root_db.try_exists()?, nested_db.try_exists()?) {
-        (true, true) => {
-            Err(AppError::InvalidCodexDir(format!(
-                "同时找到 {} 和 {}，无法确定当前 Codex 使用的数据库。请核实后在 config.toml 中设置 sqlite_home；不要移动数据库或把 --codex-dir 指向 sqlite 子目录。",
-                root_db.display(), nested_db.display()
-            )))
-        }
-        (false, true) => Ok(nested),
-        _ => Ok(root),
+    let root_exists = root_db.try_exists()?;
+    let nested_exists = nested_db.try_exists()?;
+    let dual_detected = root_exists && nested_exists;
+
+    let config = read_codex_path_config(codex)?;
+    if let Some(dir) = configured_path(codex, &config, "sqlite_home")? {
+        return Ok((dir, "config", dual_detected));
     }
+    if let Some(value) = env.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok((
+            absolute_codex_path(codex, value, &std::env::current_dir()?)?,
+            "env",
+            dual_detected,
+        ));
+    }
+    let override_dir = match explicit_override {
+        Some(Some(raw)) if !raw.trim().is_empty() => {
+            Some(absolute_codex_path(codex, raw.trim(), codex)?)
+        }
+        Some(_) => None,
+        None => get_codex_sqlite_override(&root).or_else(|| get_codex_sqlite_override(codex)),
+    };
+    if let Some(dir) = override_dir {
+        return Ok((dir, "settings", dual_detected));
+    }
+
+    match (root_exists, nested_exists) {
+        (true, true) => {
+            let root_mtime = sqlite_effective_mtime_secs(&root_db).unwrap_or(0);
+            let nested_mtime = sqlite_effective_mtime_secs(&nested_db).unwrap_or(0);
+            if !is_wsl_unc_path(&root)
+                && root_mtime >= nested_mtime.saturating_add(DUAL_SQLITE_PREFERENCE_MARGIN_SECS)
+            {
+                Ok((root, "auto_default_root", true))
+            } else {
+                Err(AppError::InvalidCodexDir(format!(
+                    "同时找到 {} 和 {}，无法确定当前 Codex 使用的数据库。请在 CC Sessions 设置中直接选择数据库，或核实后在 config.toml 中设置 sqlite_home；不要移动数据库或把 --codex-dir 指向 sqlite 子目录。",
+                    root_db.display(),
+                    nested_db.display()
+                )))
+            }
+        }
+        (false, true) => Ok((nested, "auto_nested", false)),
+        _ => Ok((root, "auto_root", false)),
+    }
+}
+
+pub fn inspect_codex_sqlite_status(
+    codex: &Path,
+    sqlite_dir: Option<&str>,
+) -> AppResult<CodexSqliteStatus> {
+    let env = std::env::var("CODEX_SQLITE_HOME").ok();
+    inspect_codex_sqlite_status_with_env(codex, env.as_deref(), sqlite_dir)
+}
+
+fn inspect_codex_sqlite_status_with_env(
+    codex: &Path,
+    env: Option<&str>,
+    sqlite_dir: Option<&str>,
+) -> AppResult<CodexSqliteStatus> {
+    let root = if codex.is_absolute() || looks_like_wsl_unc_path(codex) {
+        normalize_database_path(codex)?
+    } else {
+        normalize_database_path(&std::env::current_dir()?.join(codex))?
+    };
+    let nested = root.join("sqlite");
+    let root_db = root.join("state_5.sqlite");
+    let nested_db = nested.join("state_5.sqlite");
+    let root_exists = root_db.try_exists().unwrap_or(false);
+    let nested_exists = nested_db.try_exists().unwrap_or(false);
+    let dual_detected = root_exists && nested_exists;
+
+    let (active_path, source, ambiguous) =
+        match resolve_codex_sqlite_dir_detailed(codex, env, Some(sqlite_dir)) {
+            Ok((dir, source, _)) => (Some(dir), source.to_string(), false),
+            Err(AppError::InvalidCodexDir(_)) if dual_detected => {
+                (None, "ambiguous".to_string(), true)
+            }
+            Err(error) => return Err(error),
+        };
+
+    let mut candidates = Vec::new();
+    for (dir, db) in [(&root, &root_db), (&nested, &nested_db)] {
+        if db.is_file() {
+            let active = active_path
+                .as_ref()
+                .is_some_and(|resolved| paths_match(resolved, dir));
+            candidates.push(CodexSqliteCandidate {
+                dir: strip_verbatim(&dir.to_string_lossy()),
+                db_path: strip_verbatim(&db.to_string_lossy()),
+                modified_at: sqlite_effective_mtime_secs(db).unwrap_or(0),
+                threads_count: crate::state_db::count_threads_at(db).ok(),
+                active,
+            });
+        }
+    }
+    if let Some(active) = active_path.as_ref() {
+        if !candidates
+            .iter()
+            .any(|c| paths_match(active, Path::new(&c.dir)))
+        {
+            let custom_db = active.join("state_5.sqlite");
+            if custom_db.is_file() {
+                candidates.push(CodexSqliteCandidate {
+                    dir: strip_verbatim(&active.to_string_lossy()),
+                    db_path: strip_verbatim(&custom_db.to_string_lossy()),
+                    modified_at: sqlite_effective_mtime_secs(&custom_db).unwrap_or(0),
+                    threads_count: crate::state_db::count_threads_at(&custom_db).ok(),
+                    active: true,
+                });
+            }
+        }
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .modified_at
+            .cmp(&left.modified_at)
+            .then_with(|| right.active.cmp(&left.active))
+    });
+
+    Ok(CodexSqliteStatus {
+        active_dir: active_path.map(|dir| strip_verbatim(&dir.to_string_lossy())),
+        source,
+        ambiguous,
+        dual_detected,
+        candidates,
+    })
 }
 
 fn read_codex_path_config(codex: &Path) -> AppResult<toml::Table> {
@@ -727,5 +948,78 @@ mod tests {
 
         let traversal = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\..\bob\project");
         assert!(codex_record_path_from_host(codex, traversal).is_err());
+    }
+
+    #[test]
+    fn prefers_newer_non_wsl_root_db_over_stale_nested_copy_and_supports_override() -> AppResult<()>
+    {
+        use rusqlite::Connection;
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let f = SqliteFixture::new();
+        let root_db = f.0.join("state_5.sqlite");
+        let nested_db = f.0.join("sqlite/state_5.sqlite");
+
+        for (db, id) in [(&root_db, "root-1"), (&nested_db, "nested-1")] {
+            let conn = Connection::open(db)?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE threads (id TEXT); INSERT INTO threads VALUES ('{id}');"
+            ))?;
+        }
+        let now = SystemTime::now();
+        let stale = now - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&nested_db)?
+            .set_times(FileTimes::new().set_modified(stale))?;
+        File::options()
+            .write(true)
+            .open(&root_db)?
+            .set_times(FileTimes::new().set_modified(now))?;
+
+        let (resolved, source, dual) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+        assert_eq!(resolved, f.0);
+        assert_eq!(source, "auto_default_root");
+        assert!(dual);
+
+        let status = inspect_codex_sqlite_status_with_env(&f.0, None, None)?;
+        assert!(status.dual_detected);
+        assert!(!status.ambiguous);
+        assert_eq!(status.source, "auto_default_root");
+        assert_eq!(status.candidates.len(), 2);
+        assert!(status.candidates[0].active);
+        assert_eq!(status.candidates[0].threads_count, Some(1));
+
+        // Explicit CC Sessions override selects sqlite/ when neither config.toml nor env is set.
+        set_codex_sqlite_override(&f.0, Some(Path::new("sqlite")));
+        let (override_dir, override_src, _) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+        assert_eq!(override_dir, f.0.join("sqlite"));
+        assert_eq!(override_src, "settings");
+
+        // CODEX_SQLITE_HOME still outranks CC Sessions override.
+        let (env_dir, env_src, _) =
+            resolve_codex_sqlite_dir_detailed(&f.0, Some(f.0.to_str().unwrap()), None)?;
+        assert_eq!(env_dir, f.0);
+        assert_eq!(env_src, "env");
+        set_codex_sqlite_override(&f.0, None);
+
+        // If sqlite/ is newer than root, auto mode remains ambiguous until user chooses.
+        File::options()
+            .write(true)
+            .open(&root_db)?
+            .set_times(FileTimes::new().set_modified(stale))?;
+        File::options()
+            .write(true)
+            .open(&nested_db)?
+            .set_times(FileTimes::new().set_modified(now))?;
+        assert!(resolve_codex_sqlite_dir_detailed(&f.0, None, None).is_err());
+        let ambiguous = inspect_codex_sqlite_status_with_env(&f.0, None, None)?;
+        assert!(ambiguous.ambiguous);
+        assert!(ambiguous.dual_detected);
+        assert!(ambiguous.active_dir.is_none());
+        assert_eq!(ambiguous.candidates.len(), 2);
+
+        Ok(())
     }
 }
