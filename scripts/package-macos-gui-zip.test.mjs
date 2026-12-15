@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { assertMacArchitecture, assertMatchingManifests, macGuiZipTarget } from './package-macos-gui-zip.mjs';
+
+test('Tauri signs the macOS bundle before creating the DMG and archives', () => {
+  const config = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
+  assert.equal(config.bundle.macOS?.signingIdentity, '-');
+});
 
 test('GUI ZIP names and architecture checks cover both macOS runners', () => {
   assert.deepEqual(macGuiZipTarget('macos-arm64', '0.7.3'), {

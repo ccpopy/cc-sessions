@@ -298,6 +298,19 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+// 路径直传可能指向未配置的目录，不能用其他目录里同 ID 的会话判断归属。
+pub(crate) fn summary_for_locator(locator: &SessionLocator) -> AppResult<Option<SessionSummary>> {
+    let root = Path::new(&locator.root);
+    let sessions = scan_store(
+        root,
+        &locator.store,
+        Some(Instant::now() + TOKEN_SCAN_BUDGET),
+    )?;
+    Ok(sessions
+        .into_iter()
+        .find(|session| session.id == locator.session))
+}
+
 fn scan_store(
     root: &Path,
     store: &str,

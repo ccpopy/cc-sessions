@@ -10,7 +10,6 @@
 //! - 未配对的异步 `GENERIC` 工具返回不会破坏其他调用配对，记录告警后安全跳过。
 
 use std::collections::VecDeque;
-use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -43,18 +42,9 @@ pub(super) struct AntigravityTool {
 }
 
 /// 读取一个 Antigravity 主会话并归一化。
-pub(super) fn parse(
-    cli_dir: &Path,
-    app_dir: &Path,
-    locator: &str,
-) -> AppResult<ParsedAntigravitySession> {
+pub(super) fn parse(locator: &str) -> AppResult<ParsedAntigravitySession> {
     let decoded = crate::antigravity_sessions::decode_locator(locator)?;
-    let summary = crate::antigravity_sessions::list_sessions(cli_dir, app_dir)
-        .ok()
-        .and_then(|list| {
-            list.into_iter()
-                .find(|session| session.rollout_path == locator || session.id == decoded.session)
-        });
+    let summary = crate::antigravity_sessions::summary_for_locator(&decoded)?;
 
     if let Some(ref found) = summary {
         if crate::sessions::session_is_subagent(found) {
@@ -773,7 +763,7 @@ mod tests {
         setup_codex_dir(&codex_dir);
 
         let sub_id = "abababab-abab-abab-abab-abababababab";
-        write_ag_store(
+        let transcript = write_ag_store(
             &ag_app,
             &project,
             sub_id,
@@ -805,6 +795,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("子会话"));
+
+        // A plain transcript can come from a store outside both configured directories.
+        let result = parse(transcript.to_str().unwrap());
+        assert!(matches!(result, Err(error) if error.to_string().contains("子会话")));
         fs::remove_dir_all(root).ok();
     }
 }

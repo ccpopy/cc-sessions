@@ -239,11 +239,7 @@ pub fn convert_session_with_target(
             }
         }
         "antigravity" => {
-            let parsed = antigravity::parse(
-                &dirs.antigravity_path(),
-                &dirs.antigravity_app_path(),
-                &rollout_path,
-            )?;
+            let parsed = antigravity::parse(&rollout_path)?;
             match target_provider.as_deref() {
                 Some("claude") => write_claude_session(
                     &codex_dir,

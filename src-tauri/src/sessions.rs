@@ -6578,6 +6578,36 @@ mod tests {
     }
 
     #[test]
+    fn dual_db_delete_keeps_secondary_cleanup_in_the_original_database_directory() -> AppResult<()>
+    {
+        use rusqlite::Connection;
+        let codex = temp_dir("delete-dual-db");
+        let nested = codex.join("sqlite");
+        let id = "01a273f9-74d5-7c13-b6b2-0b3f8482a288";
+        for (dir, updated) in [(&codex, 2000), (&nested, 1000)] {
+            let state = create_codex_threads_table(dir)?;
+            state.execute(
+                "INSERT INTO threads (id, updated_at) VALUES (?1, ?2)",
+                params![id, updated],
+            )?;
+            let queue = Connection::open(dir.join("queue_1.sqlite"))?;
+            queue.execute_batch("CREATE TABLE queued_items (thread_id TEXT)")?;
+            queue.execute("INSERT INTO queued_items VALUES (?1)", [id])?;
+        }
+        assert_eq!(paths::codex_sqlite_dir(&codex)?, codex);
+        let outcome = codex_delete::delete_codex_artifacts(&codex, id)?;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        for (dir, expected) in [(&nested, 1), (&codex, 0)] {
+            let queue = Connection::open(dir.join("queue_1.sqlite"))?;
+            let count: i64 =
+                queue.query_row("SELECT count(*) FROM queued_items", [], |r| r.get(0))?;
+            assert_eq!(count, expected, "{}", dir.display());
+        }
+        fs::remove_dir_all(codex)?;
+        Ok(())
+    }
+
+    #[test]
     fn delete_codex_cleans_secondary_core_dbs_and_prod_desktop_state() -> AppResult<()> {
         use rusqlite::Connection;
         let codex = temp_dir("delete-codex-0178-dbs");

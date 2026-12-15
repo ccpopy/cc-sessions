@@ -92,7 +92,12 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
             })
             .collect(),
     )?;
-    let state = state_db::open(codex_dir)?;
+    // 删除最新会话会改变双库活跃度。附属库必须跟随本次实际写入的主库。
+    let state_path = paths::state_db_path(codex_dir)?;
+    let sqlite_dir = state_path
+        .parent()
+        .expect("state_db_path includes a file name");
+    let state = state_db::open_at(&state_path)?;
     // 是否挂载可选扩展表：存在时按删除单元同步清理，兼容旧版本 Codex schema。
     let spawn_edges_attached = sqlite_table_exists(&state, "thread_spawn_edges")?;
     let read_receipts_attached = sqlite_table_exists(&state, "thread_read_receipts")?;
@@ -291,7 +296,7 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     }
 
     if let Err(error) =
-        clear_secondary_core_sqlite_stores(codex_dir, &unique_ids, &all_history_thread_ids)
+        clear_secondary_core_sqlite_stores(sqlite_dir, &unique_ids, &all_history_thread_ids)
     {
         let message = format!("会话主体已删除，但 Codex 附属状态库清理失败: {error}");
         for outcome in &mut outcomes {
@@ -678,12 +683,10 @@ fn open_optional_core_sqlite(path: &Path) -> AppResult<Option<rusqlite::Connecti
 /// 清理 Codex 0.172+ / 0.178+ 新增的附属 Core SQLite 数据库残留行。
 /// 每个库与每张表均按存在性条件执行，对旧版 Codex 完全无害。
 fn clear_secondary_core_sqlite_stores(
-    codex_dir: &Path,
+    sqlite_dir: &Path,
     thread_ids: &[String],
     rollout_ids: &[String],
 ) -> AppResult<()> {
-    let sqlite_dir = paths::codex_sqlite_dir(codex_dir)?;
-
     // 1. turn_metadata_1.sqlite (turns / facts, keyed by rollout id)
     if let Some(mut conn) = open_optional_core_sqlite(&sqlite_dir.join("turn_metadata_1.sqlite"))? {
         if sqlite_table_exists(&conn, "turns")?

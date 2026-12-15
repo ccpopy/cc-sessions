@@ -446,6 +446,10 @@ fn resolve_dual_sqlite_candidate(
 
     let root_fp = probe_state_db_fingerprint(root_db);
     let nested_fp = probe_state_db_fingerprint(nested_db);
+    // 探测失败不等于空库，不能因此选中另一份（可能已过时的）数据库。
+    if root_fp.threads_count.is_none() || nested_fp.threads_count.is_none() {
+        return None;
+    }
 
     // 1. 优先避开 backfill_state 卡在 running 的残缺库。
     if root_fp.is_stuck_running() && nested_fp.is_populated_not_running() {
@@ -978,6 +982,7 @@ pub fn checked_relative_path(raw: &str) -> AppResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     struct SqliteFixture(PathBuf);
 
@@ -1263,6 +1268,48 @@ mod tests {
         assert!(ambiguous.active_dir.is_none());
         assert_eq!(ambiguous.candidates.len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn dual_db_unreadable_candidate_must_not_make_the_other_database_win() -> AppResult<()> {
+        let f = SqliteFixture::new();
+        fs::write(f.0.join("state_5.sqlite"), b"not a sqlite database")?;
+        rusqlite::Connection::open(f.0.join("sqlite/state_5.sqlite"))?.execute_batch(
+            "CREATE TABLE threads (updated_at INTEGER); INSERT INTO threads VALUES (1234);",
+        )?;
+        let status = inspect_codex_sqlite_status_with_env(&f.0, None, None)?;
+        assert!(status.ambiguous);
+        assert!(status.active_dir.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dual_db_large_wal_probe_does_not_create_source_shm() -> AppResult<()> {
+        let f = SqliteFixture::new();
+        let source = rusqlite::Connection::open(f.0.join("seed.sqlite"))?;
+        source.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE threads (updated_at INTEGER);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO threads VALUES (4321);",
+        )?;
+        let db = f.0.join("sqlite/state_5.sqlite");
+        fs::copy(f.0.join("seed.sqlite"), &db)?;
+        fs::copy(
+            f.0.join("seed.sqlite-wal"),
+            f.0.join("sqlite/state_5.sqlite-wal"),
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&db)?
+            .set_len(65 * 1024 * 1024)?;
+        rusqlite::Connection::open(f.0.join("state_5.sqlite"))?.execute_batch(
+            "CREATE TABLE threads (updated_at INTEGER); INSERT INTO threads VALUES (1234);",
+        )?;
+        let status = inspect_codex_sqlite_status_with_env(&f.0, None, None)?;
+        assert!(!f.0.join("sqlite/state_5.sqlite-shm").exists());
+        assert!(status.ambiguous);
         Ok(())
     }
 

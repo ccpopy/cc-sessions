@@ -34,10 +34,13 @@ impl Drop for SqliteSnapshot {
 }
 
 pub fn open(codex_dir: &Path) -> AppResult<Connection> {
-    let path = paths::state_db_path(codex_dir)?;
-    let existed = path.is_file() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+    open_at(&paths::state_db_path(codex_dir)?)
+}
+
+pub(crate) fn open_at(path: &Path) -> AppResult<Connection> {
+    let existed = path.is_file() && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
     let conn = Connection::open_with_flags(
-        &path,
+        path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     // 已有库保留其既有 journal_mode（兼容 codex migrate-nfs-db 切成的 DELETE 等模式），
@@ -85,61 +88,45 @@ pub(crate) fn open_ro_at(source: PathBuf, db_name: &str) -> AppResult<ReadOnlyCo
 
 const PROBE_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Strictly side-effect-free read-only probe for SQLite databases.
-///
-/// Never creates/touches `-shm` or modifies the target database/WAL mtime:
-/// - When no non-empty `-wal` exists on a local filesystem, opens directly with `?mode=ro&immutable=1`.
-/// - When a non-empty `-wal` exists (or on WSL UNC), copies db + sidecars to a temporary snapshot
-///   (up to `PROBE_SNAPSHOT_MAX_BYTES`) so latest WAL commits are visible without touching the
-///   original directory or `-shm`. Falls back to direct read-only open only for oversized DBs.
+/// 普通只读连接仍可能创建 -shm。探测时只读主文件或临时快照，失败时不得回退到原库。
 pub(crate) fn open_ro_probe_at(source: &Path) -> AppResult<ReadOnlyConnection> {
     let db_name = source
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("state_5.sqlite");
-    let wal_path = sqlite_sidecar_path(source, "-wal");
-    let has_nonempty_wal = fs::metadata(&wal_path)
-        .map(|meta| meta.is_file() && meta.len() > 0)
-        .unwrap_or(false);
-
+        .ok_or_else(|| AppError::Path(format!("SQLite 文件名无效: {}", source.display())))?;
     if paths::is_wsl_unc_path(source) {
         return open_ro_at(source.to_path_buf(), db_name);
     }
-
-    if !has_nonempty_wal {
-        if let Ok(conn) = open_ro_immutable(source) {
-            return Ok(ReadOnlyConnection {
-                conn,
-                _snapshot: None,
-            });
-        }
+    let wal_bytes = match fs::metadata(sqlite_sidecar_path(source, "-wal")) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    if wal_bytes == 0 {
+        return Ok(ReadOnlyConnection {
+            conn: open_ro_immutable(source)?,
+            _snapshot: None,
+        });
     }
-
-    let db_bytes = fs::metadata(source).map(|meta| meta.len()).unwrap_or(0);
-    let wal_bytes = fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0);
-    if has_nonempty_wal && db_bytes.saturating_add(wal_bytes) <= PROBE_SNAPSHOT_MAX_BYTES {
-        if let Some(parent) = source.parent() {
-            if let Ok((snapshot_db, snapshot)) = snapshot_sqlite_db(parent, db_name) {
-                if let Ok(conn) = Connection::open_with_flags(
-                    snapshot_db,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) {
-                    return Ok(ReadOnlyConnection {
-                        conn,
-                        _snapshot: snapshot,
-                    });
-                }
-            }
-        }
+    if matches!(db_name, "state_5.sqlite" | "codex.db")
+        && fs::metadata(source)?.len().saturating_add(wal_bytes) > PROBE_SNAPSHOT_MAX_BYTES
+    {
+        return Err(AppError::Other(format!(
+            "SQLite 数据库与 WAL 超过只读探测上限: {}",
+            source.display()
+        )));
     }
-
+    let parent = source
+        .parent()
+        .ok_or_else(|| AppError::Path("SQLite 路径缺少父目录".into()))?;
+    let (db_path, snapshot) = snapshot_sqlite_db(parent, db_name)?;
     let conn = Connection::open_with_flags(
-        source,
+        db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     Ok(ReadOnlyConnection {
         conn,
-        _snapshot: None,
+        _snapshot: snapshot,
     })
 }
 
@@ -186,9 +173,9 @@ fn snapshot_sqlite_db(
             .unwrap_or_default()
             .as_nanos()
     ));
-    fs::create_dir_all(&snapshot_dir)?;
-
-    let snapshot_db = snapshot_dir.join(db_name);
+    fs::create_dir(&snapshot_dir)?;
+    let snapshot = SqliteSnapshot { dir: snapshot_dir };
+    let snapshot_db = snapshot.dir.join(db_name);
     copy_sqlite_file(&source_db, &snapshot_db, true)?;
     copy_sqlite_file(
         &sqlite_sidecar_path(&source_db, "-wal"),
@@ -201,7 +188,7 @@ fn snapshot_sqlite_db(
         false,
     )?;
 
-    Ok((snapshot_db, Some(SqliteSnapshot { dir: snapshot_dir })))
+    Ok((snapshot_db, Some(snapshot)))
 }
 
 fn copy_sqlite_file(source: &Path, dest: &Path, required: bool) -> AppResult<()> {

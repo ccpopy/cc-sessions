@@ -57,7 +57,8 @@ Cursor 的会话存在一个共享数据库里，改动方式和其他工具不�
 | Windows 便携压缩包 | `cc-session-manager-portable-v<版本号>-windows.zip` | 解压后运行，应用更新会替换该目录中的程序 |
 | macOS Apple Silicon | `CC.Sessions_<版本号>_aarch64.dmg` | 适用于 M 系列芯片 |
 | macOS Intel | `CC.Sessions_<版本号>_x64.dmg` | 适用于 Intel Mac |
-| macOS 解压版 | `CC.Sessions_aarch64.app.tar.gz` 或 `CC.Sessions_x64.app.tar.gz` | 根据芯片选择，普通用户优先下载 DMG |
+| macOS 桌面版 ZIP | `CC.Sessions_<版本号>_aarch64.app.zip` 或 `CC.Sessions_<版本号>_x64.app.zip` | 根据芯片选择，解压后将应用拖到「应用程序」 |
+| macOS 其他压缩包 | `CC.Sessions_aarch64.app.tar.gz` 或 `CC.Sessions_x64.app.tar.gz` | 普通用户优先下载 DMG 或桌面版 ZIP |
 | Debian / Ubuntu | `CC.Sessions_<版本号>_amd64.deb` | 使用系统软件包安装 |
 | Fedora / RHEL | `CC.Sessions-<版本号>-1.x86_64.rpm` | 使用系统软件包安装 |
 | 其他 Linux 桌面 | `CC.Sessions_<版本号>_amd64.AppImage` | 赋予执行权限后运行 |
@@ -274,7 +275,9 @@ cc-sessions --codex-dir "\\wsl.localhost\Ubuntu\home\me\.codex" list
 
 `--codex-dir` 始终填写 Codex 数据根目录（例如 `~/.codex`），不要因为数据库在 `~/.codex/sqlite/state_5.sqlite` 就改填 `~/.codex/sqlite`。会话文件、`config.toml` 和索引仍从数据根目录读取。
 
-数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME` 或 CC Sessions 设置/命令行传入的 `--codex-sqlite-dir`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；若非 WSL 本地目录下同时存在根目录与 `sqlite/` 两份 `state_5.sqlite`，应用会以**零副作用只读 SQLite 内容指纹**自动比对活跃度（依次核验 `backfill_state` 状态、`_sqlx_migrations` 架构版本、`threads` 最新活跃时间、`sqlite/codex.db` 本地目录命中率与文件时间回退，全程不触碰 `-shm`），自动优先选择活跃库并给出可切换/关闭的提示条；若仍无法区分或属于 WSL 路径，界面会直接列出候选数据库供一键选择（保存在 CC Sessions 自身设置中，无需改动 `config.toml`），也支持在 `config.toml` 中设置 `sqlite_home`。不会自动移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
+数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME` 或 CC Sessions 设置/命令行传入的 `--codex-sqlite-dir`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；若非 WSL 本地目录下同时存在根目录与 `sqlite/` 两份 `state_5.sqlite`，应用会只读比对两份库的迁移状态、架构版本、会话活跃时间、目录记录和文件时间，不会创建或修改原库的 `-shm`。自动选中活跃库后，可在列表顶部固定或切换。
+
+如果无法区分、任一状态库探测失败（例如存在非空 WAL 且主文件和 WAL 合计超过 64 MiB），或两份库位于 WSL 路径，界面会列出候选数据库供手动选择（保存在 CC Sessions 自身设置中，无需改动 `config.toml`），也支持在 `config.toml` 中设置 `sqlite_home`。不会自动移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
 
 Windows 可通过上述 WSL UNC 路径浏览数据，但服务商迁移和原生会话分支需要在同一个 WSL 发行版里运行 Linux 版 CC Sessions 与 Linux 版 Codex。Windows 版不会调用本机 Codex 去恢复 Linux 工作目录。若 WSL 中没有可运行的 `codex`，需先准备 Linux 版 Codex CLI 并确保 `codex --version` 正常，然后运行：
 
@@ -442,13 +445,17 @@ Cursor 的子会话由主会话持有引用，单独删掉会让主会话指向�
 </details>
 
 <details>
-<summary>macOS 提示应用无法打开怎么办？</summary>
+<summary>macOS 安装后提示“已损坏”或无法打开怎么办？</summary>
 
-如果系统阻止未签名应用，可以在确认文件来自本项目 Release 后移除隔离标记：
+1. 退出旧版，从 [Releases](https://github.com/ccpopy/cc-sessions/releases/latest) 下载对应芯片的 DMG 或桌面版 ZIP：M 系列选 `aarch64`，Intel 选 `x64`。打开 DMG 或解压 ZIP，将 `CC Sessions.app` 拖到「应用程序」并替换旧版，再从「应用程序」打开。
+2. 从 v0.7.8 起，应用包和内置命令行程序均使用本地签名（ad-hoc），未经过 Apple 公证。如果仍提示损坏或启动后立即退出，可在终端检查应用包：
 
-```bash
-xattr -d com.apple.quarantine "/Applications/CC Sessions.app"
-```
+   ```bash
+   codesign --verify --deep --strict --verbose=2 "/Applications/CC Sessions.app"
+   ```
+
+   如果验签失败，请重新下载并核对**下载文件**的 SHA-256 与 Release 附件所列值是否一致，不要强制打开。
+3. 如果仅提示开发者身份无法验证，且已确认来源可信，可在首次尝试打开后，按 [Apple 指引](https://support.apple.com/zh-cn/102445) 前往「系统设置 → 隐私与安全性 → 仍要打开」。
 
 </details>
 

@@ -878,12 +878,12 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
       {isCodex &&
         !error &&
         codexSqliteStatus?.dual_detected &&
-        codexSqliteStatus.source === "auto_default_root" &&
+        (codexSqliteStatus.source === "auto_default_root" || codexSqliteStatus.source === "auto_nested") &&
         !dismissedDualSqliteNotice && (
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-900 dark:text-amber-200">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1 break-words">
-              检测到 <code>sqlite/</code> 子目录存在旧版 <code>state_5.sqlite</code>，已自动使用较新的根目录数据库。
+              检测到两份 <code>state_5.sqlite</code>，已自动使用{codexSqliteStatus.source === "auto_nested" ? " sqlite/ 子目录" : "根目录"}数据库。
               {codexSqliteStatus.candidates.length >= 2 && (
                 <>
                   {" "}
@@ -917,7 +917,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
                   onClick={() => void selectCodexSqliteDir(codexSqliteStatus.active_dir!)}
                   className="h-6 px-2 text-[11px]"
                 >
-                  固定根目录
+                  {codexSqliteStatus.source === "auto_nested" ? "固定 sqlite/" : "固定根目录"}
                 </Button>
               )}
               <Button

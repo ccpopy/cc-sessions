@@ -103,4 +103,28 @@ for (const provider of ["codex", "claude", "opencode"] as const)
             await act(async () => root.unmount());
         }
     });
+test("Codex: 自动选择子目录数据库后可以固定或切回根目录", async (t) => {
+    useSettings.setState({ settings: { codex_dir: "fixture", backup_dir: "" } as any });
+    t.mock.method(api, "listSessions", async () => []);
+    t.mock.method(api, "getSessionFamilyOverlay", async () => []);
+    t.mock.method(api, "getArchiveLedger", async () => []);
+    t.mock.method(api, "getProviderInfo", async () => ({ current: "openai" }));
+    t.mock.method(api, "getProviderSyncPlan", async () => []);
+    t.mock.method(api, "inspectCodexSqliteStatus", async () => ({
+        dual_detected: true, source: "auto_nested", active_dir: "fixture/sqlite", ambiguous: false,
+        candidates: ["fixture", "fixture/sqlite"].map((dir, i) => ({
+            dir, db_path: dir + "/state_5.sqlite", active: i === 1, modified_at: 0, threads_count: i + 1,
+        })),
+    }));
+    const root = createRoot(document.getElementById("root")!);
+    try {
+        await act(async () => root.render(<MemoryRouter><TooltipProvider><SessionsRoute provider="codex"/></TooltipProvider></MemoryRouter>));
+        const buttons = [...document.querySelectorAll("button")].map(b => b.textContent?.trim());
+        assert.ok(buttons.includes("固定 sqlite/"));
+        assert.ok(buttons.includes("改用 根目录"));
+        assert.ok(!buttons.includes("固定根目录"));
+    } finally {
+        await act(async () => root.unmount());
+    }
+});
 test.after(() => dom.window.close());

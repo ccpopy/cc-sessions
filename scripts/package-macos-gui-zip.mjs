@@ -121,6 +121,7 @@ export async function packageMacGuiZip(platform, version, {
     const extractedRoot = path.join(scratch, appName);
     assert.deepEqual(await fs.readdir(scratch), [appName], 'ZIP must extract to one top-level .app');
     assertMatchingManifests(await manifest(appPath), await manifest(extractedRoot));
+    command('codesign', ['--verify', '--deep', '--strict', '--verbose=2', extractedRoot]);
     const size = (await fs.stat(archive)).size;
     if (size <= 0) throw new Error(`Empty GUI ZIP: ${archive}`);
     console.log(`${archive} (${size} bytes; extracted files, modes, symlinks and xattrs verified)`);

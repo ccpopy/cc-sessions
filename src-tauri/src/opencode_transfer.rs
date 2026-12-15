@@ -223,10 +223,20 @@ pub fn import_snapshot(
         &target_cwd,
         &target.project_id,
     )?;
-    transaction.commit()?;
-    if let Some(diff_content) = snapshot.session_diff.as_deref() {
-        write_session_diff(data_dir, &snapshot.session_id, diff_content)?;
+    let mut journal = crate::mutation_journal::MutationJournal::default();
+    if let Some(content) = snapshot.session_diff.as_deref() {
+        let path = session_diff_file_path(data_dir, &snapshot.session_id)?;
+        if let Err(error) = write_session_diff(data_dir, &path, content, &mut journal) {
+            return Err(
+                crate::mutation_journal::rollback_transaction_with_compensation(
+                    transaction,
+                    journal,
+                    error,
+                ),
+            );
+        }
     }
+    crate::mutation_journal::commit_transaction_with_compensation(transaction, journal)?;
 
     Ok(SnapshotImportOutcome {
         written: true,
@@ -479,7 +489,17 @@ fn insert_snapshot_rows(
     let mut tables = snapshot.tables.iter().collect::<Vec<_>>();
     tables.sort_by_key(|table| table_priority(&table.name));
     for table in tables {
+        let required = matches!(
+            table.name.as_str(),
+            SESSION_TABLE | "message" | "part" | "session_message"
+        );
         if !table_exists(transaction, &table.name)? {
+            if required && !table.rows.is_empty() {
+                return Err(AppError::Other(format!(
+                    "OpenCode 目标数据库缺少 {} 表，无法完整导入会话",
+                    table.name
+                )));
+            }
             continue;
         }
         if SENSITIVE_OR_SHARED_TABLES.contains(&table.name.as_str()) {
@@ -500,6 +520,12 @@ fn insert_snapshot_rows(
             .filter(|(_, name)| target_names.contains(name.as_str()))
             .collect::<Vec<_>>();
         if selected.is_empty() {
+            if required && !table.rows.is_empty() {
+                return Err(AppError::Other(format!(
+                    "OpenCode 目标表 {} 与快照没有匹配列",
+                    table.name
+                )));
+            }
             continue;
         }
         let selected_names = selected
@@ -517,9 +543,7 @@ fn insert_snapshot_rows(
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
         if !missing_required.is_empty() {
-            if table.name == SESSION_TABLE
-                || matches!(table.name.as_str(), "message" | "part" | "session_message")
-            {
+            if required {
                 return Err(AppError::Other(format!(
                     "OpenCode 目标表 {} 有快照无法提供的必填列: {}",
                     table.name,
@@ -1130,20 +1154,25 @@ fn read_session_diff(data_dir: &Path, session_id: &str) -> AppResult<Option<Stri
     Ok(Some(fs::read_to_string(&path)?))
 }
 
-fn write_session_diff(data_dir: &Path, session_id: &str, content: &str) -> AppResult<()> {
-    let diff_dir = data_dir.join("storage").join("session_diff");
-    fs::create_dir_all(&diff_dir)?;
-    let path = session_diff_file_path(data_dir, session_id)?;
+fn write_session_diff(
+    data_dir: &Path,
+    path: &Path,
+    content: &str,
+    journal: &mut crate::mutation_journal::MutationJournal,
+) -> AppResult<()> {
     crate::path_safety::validate_descendant(
-        &diff_dir,
-        &path,
+        data_dir,
+        path,
         crate::path_safety::EntryKind::File,
         true,
         "OpenCode session_diff 文件",
     )?;
-    crate::atomic_file::overwrite_with_writer(&path, |file| {
-        file.write_all(content.as_bytes())?;
-        Ok(())
+    fs::create_dir_all(data_dir.join("storage/session_diff"))?;
+    journal.mutate_file(path, || {
+        crate::atomic_file::overwrite_with_writer(path, |file| {
+            file.write_all(content.as_bytes())?;
+            Ok(())
+        })
     })
 }
 
@@ -1506,6 +1535,54 @@ mod tests {
 
         for path in [root, old_cwd, target_cwd] {
             fs::remove_dir_all(path).ok();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_rejects_missing_message_table_without_replacing_local_data() -> AppResult<()> {
+        let source = temp_dir("messages-source");
+        let target = temp_dir("messages-target");
+        let cwd = temp_dir("messages-cwd");
+        for root in [&source, &target] {
+            create_db(root, false)?;
+            seed(root, &cwd)?;
+        }
+        Connection::open(crate::opencode_sessions::database_path(&source))?.execute_batch(
+            "CREATE TABLE session_message (session_id TEXT, seq INTEGER, data TEXT, PRIMARY KEY(session_id, seq));
+             INSERT INTO session_message VALUES ('ses_test', 1, 'new message');",
+        )?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&target))?;
+        db.execute("UPDATE part SET data='local message'", [])?;
+        let snapshot = export_snapshot(&source, "ses_test")?;
+        let result = import_snapshot(&target, &snapshot, None, &ImportMode::Overwrite);
+        assert!(matches!(result, Err(error) if error.to_string().contains("session_message")));
+        let message: String = db.query_row("SELECT data FROM part", [], |row| row.get(0))?;
+        assert_eq!(message, "local message");
+        drop(db);
+        for path in [source, target, cwd] {
+            fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_rolls_back_when_session_diff_cannot_be_written() -> AppResult<()> {
+        let source = temp_dir("diff-source");
+        let target = temp_dir("diff-target");
+        let cwd = temp_dir("diff-cwd");
+        create_db(&source, false)?;
+        create_db(&target, false)?;
+        seed(&source, &cwd)?;
+        let mut snapshot = export_snapshot(&source, "ses_test")?;
+        snapshot.session_diff = Some("[]".into());
+        fs::create_dir_all(target.join("storage/session_diff/ses_test.json"))?;
+        assert!(import_snapshot(&target, &snapshot, None, &ImportMode::Overwrite).is_err());
+        let db = Connection::open(crate::opencode_sessions::database_path(&target))?;
+        assert!(session_state(&db, "ses_test")?.is_none());
+        drop(db);
+        for path in [source, target, cwd] {
+            fs::remove_dir_all(path)?;
         }
         Ok(())
     }

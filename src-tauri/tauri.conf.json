@@ -29,6 +29,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "resources": {
       "../LICENSE": "LICENSE",
       "../third_party_licenses/magpie-MIT.txt": "third_party_licenses/magpie-MIT.txt"

@@ -134,6 +134,41 @@ jobs:
         if: matrix.label == 'macos-arm64' || matrix.label == 'macos-intel'
         run: node scripts/package-macos-gui-zip.mjs --platform ${{ matrix.label }}
 
+      - name: Verify macOS app signatures and startup from DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          arch=x64
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then arch=aarch64; fi
+          bundle=src-tauri/target/release/bundle
+          dmg="$bundle/dmg/CC Sessions_${version}_${arch}.dmg"
+          scratch=$(mktemp -d "$RUNNER_TEMP/mac-check.XXXXXX")
+          mkdir "$scratch/volume" "$scratch/archive"
+          hdiutil verify "$dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$scratch/volume" "$dmg"
+          trap 'hdiutil detach "$scratch/volume"' EXIT
+          app="$scratch/CC Sessions.app"
+          ditto "$scratch/volume/CC Sessions.app" "$app"
+          tar -xzf "$bundle/macos/CC Sessions.app.tar.gz" -C "$scratch/archive"
+          for package in "$app" "$scratch/archive/CC Sessions.app"; do
+            test -s "$package/Contents/_CodeSignature/CodeResources"
+            codesign --verify --deep --strict --verbose=2 "$package"
+            codesign --verify --strict --verbose=2 "$package/Contents/MacOS/cc-sessions"
+          done
+          "$app/Contents/MacOS/cc-sessions" --help > /dev/null
+          "$app/Contents/MacOS/cc-session-manager" &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid"; then
+            echo "CC Sessions exited during startup"
+            wait "$pid"
+            exit 1
+          fi
+          kill "$pid"
+          echo "Verified signed macOS packages and startup on $RUNNER_ARCH"
+
       - name: Upload macOS GUI ZIP
         if: matrix.label == 'macos-arm64' || matrix.label == 'macos-intel'
         shell: pwsh
