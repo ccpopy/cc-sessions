@@ -25,6 +25,12 @@ export function RenameSessionDialog({ open, onOpenChange, session, onSubmit }: P
   const [title, setTitle] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const originalTitle = session
+    ? sessionDisplayTitle(session.title, session.first_user_message).trim()
+    : "";
+  const trimmedTitle = title.trim();
+  const unchanged = Boolean(originalTitle) && trimmedTitle === originalTitle;
+
   useEffect(() => {
     if (open && session) {
       setTitle(sessionDisplayTitle(session.title, session.first_user_message));
@@ -32,11 +38,10 @@ export function RenameSessionDialog({ open, onOpenChange, session, onSubmit }: P
   }, [open, session]);
 
   const submit = async () => {
-    const trimmed = title.trim();
-    if (!trimmed || saving) return;
+    if (!trimmedTitle || unchanged || saving) return;
     setSaving(true);
     try {
-      await onSubmit(trimmed);
+      await onSubmit(trimmedTitle);
       onOpenChange(false);
     } catch {
       // 错误已由调用方 toast，弹窗保持打开供修改重试
@@ -58,6 +63,7 @@ export function RenameSessionDialog({ open, onOpenChange, session, onSubmit }: P
           aria-label="会话名称"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
+          onFocus={(e) => e.currentTarget.select()}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing) void submit();
           }}
@@ -69,7 +75,7 @@ export function RenameSessionDialog({ open, onOpenChange, session, onSubmit }: P
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
             取消
           </Button>
-          <Button onClick={() => void submit()} disabled={saving || !title.trim()}>
+          <Button onClick={() => void submit()} disabled={saving || !trimmedTitle || unchanged}>
             {saving && <Loader2 className="h-4 w-4 animate-spin" />}
             保存
           </Button>

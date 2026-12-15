@@ -1,4 +1,5 @@
-import type { FamilyOverlay, SessionSummary } from "@/lib/api";
+import type { FamilyOverlay, SessionProvider, SessionSummary } from "@/lib/api";
+import { antigravityParentId } from "@/lib/antigravity";
 
 export type CodexThreadSpawnSource = {
   parentThreadId: string;
@@ -101,8 +102,12 @@ export function parseCodexThreadSpawnSource(
 export function collectRelatedSubagents(
   rootSessionId: string,
   sessions: readonly SessionSummary[],
+  provider: SessionProvider = "codex",
 ): RelatedSubagentSession[] {
-  if (!SESSION_ID_PATTERN.test(rootSessionId)) return [];
+  if (provider === "antigravity") {
+    return collectAntigravitySubagents(rootSessionId, sessions);
+  }
+  if (provider !== "codex" || !SESSION_ID_PATTERN.test(rootSessionId)) return [];
 
   const childrenByParent = new Map<
     string,
@@ -147,6 +152,58 @@ export function collectRelatedSubagents(
   };
 
   visit(rootSessionId, 1);
+  return related;
+}
+
+function collectAntigravitySubagents(
+  rootSessionId: string,
+  sessions: readonly SessionSummary[],
+): RelatedSubagentSession[] {
+  const normalizedRoot = rootSessionId.trim();
+  if (!normalizedRoot) return [];
+
+  const childrenByParent = new Map<string, SessionSummary[]>();
+  for (const session of sessions) {
+    if (session.provider !== "antigravity") continue;
+    const parentId = antigravityParentId(session.source);
+    if (!parentId) continue;
+    const children = childrenByParent.get(parentId) ?? [];
+    children.push(session);
+    childrenByParent.set(parentId, children);
+  }
+
+  for (const children of childrenByParent.values()) {
+    children.sort(
+      (left, right) =>
+        left.created_at - right.created_at ||
+        left.id.localeCompare(right.id),
+    );
+  }
+
+  const related: RelatedSubagentSession[] = [];
+  const visited = new Set<string>([normalizedRoot]);
+  const visit = (parentId: string, relativeDepth: number) => {
+    for (const session of childrenByParent.get(parentId) ?? []) {
+      if (visited.has(session.id)) continue;
+      visited.add(session.id);
+      const nickname = optionalText(session.agent_nickname);
+      const title = optionalText(session.title);
+      related.push({
+        id: session.id,
+        parentThreadId: parentId,
+        depth: relativeDepth,
+        relativeDepth,
+        agentPath: title && title !== nickname ? title : "",
+        nickname: nickname ?? title,
+        role: optionalText(session.agent_role),
+        createdAt: session.created_at,
+        updatedAt: session.updated_at,
+      });
+      visit(session.id, relativeDepth + 1);
+    }
+  };
+
+  visit(normalizedRoot, 1);
   return related;
 }
 

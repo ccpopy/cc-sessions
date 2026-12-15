@@ -184,7 +184,7 @@ export function FamilyHistorySheet({
         throw new Error(result.error ?? `分支 ${deleteTarget.id} 未删除干净`);
       }
       if (result.desktop_restart_required) {
-        toast.warning(`已删除 ${deleteTarget.provider} 分支，但 Desktop 列表尚未刷新`, {
+        toast.warning(`已删除 ${deleteTarget.provider} 分支，但 Codex App 列表尚未刷新`, {
           description: DESKTOP_DELETE_RESTART_NOTICE,
         });
       } else {
@@ -366,7 +366,7 @@ export function FamilyHistorySheet({
                               disabled={running}
                               onClick={() => void doSync({ branch: b, direction: "into_active" })}
                               className="shrink-0 gap-1.5"
-                              title="将此分支相对当前分支的新增内容追加到当前分支（不切换 provider）"
+                              title="将此分支相对当前分支的新增内容追加到当前分支（不切换模型服务商）"
                             >
                               合并到当前
                             </Button>
@@ -378,7 +378,7 @@ export function FamilyHistorySheet({
                               disabled={running}
                               onClick={() => void doSync({ branch: b, direction: "into_branch" })}
                               className="shrink-0 gap-1.5"
-                              title="将当前分支的新增内容追加到此历史分支（不切换 provider）"
+                              title="将当前分支的新增内容追加到此历史分支（不切换模型服务商）"
                             >
                               同步到此分支
                             </Button>
@@ -398,7 +398,7 @@ export function FamilyHistorySheet({
                             disabled={running}
                             onClick={() => setDeleteTarget(b)}
                             className="shrink-0 gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                            title="从家族中删除该历史分支（不可恢复）"
+                            title="删除该历史分支（不可恢复）"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                             删除

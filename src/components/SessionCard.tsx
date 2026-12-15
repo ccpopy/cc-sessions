@@ -44,6 +44,7 @@ import {
   shortId,
 } from "@/lib/format";
 import { ArchiveOriginBadge } from "@/components/ArchiveOriginBadge";
+import { antigravityParentId, antigravityStoreKind } from "@/lib/antigravity";
 import { isSubagentSession } from "@/lib/sessionSource";
 import { accentBadgeFor, providerLabel } from "@/lib/providerTheme";
 import { sessionDisplayPreview, sessionDisplayTitle } from "@/lib/sessionText";
@@ -72,6 +73,7 @@ type Props = {
   onSetArchiveOrigin?: (s: SessionSummary, origin: ArchiveOrigin) => Promise<void> | void;
   query?: string;
   showProject?: boolean;
+  showProviderBadge?: boolean;
   overlay?: FamilyOverlay;
   currentProvider?: string | null;
   syncing?: boolean;
@@ -101,6 +103,7 @@ export const SessionCard = memo(function SessionCard({
   onSetArchiveOrigin,
   query = "",
   showProject = true,
+  showProviderBadge = false,
   overlay,
   currentProvider,
   syncing = false,
@@ -115,6 +118,7 @@ export const SessionCard = memo(function SessionCard({
   const syncBlocked = syncing || syncDisabled;
   const isSubagent = isSubagentSession(s, overlay);
   const subagent = subagentLabel(s, isSubagent);
+  const agStoreKind = !isSubagent ? antigravityStoreKind(s) : null;
   const forkSourceId = overlay?.forked_from_id;
   const forkCount = overlay?.fork_count ?? 0;
   const isUsableCurrentProviderBranch =
@@ -156,9 +160,14 @@ export const SessionCard = memo(function SessionCard({
         <div className="min-w-0 flex-1">
           {/* 标题 + 最近活动时间 */}
           <div className="flex min-w-0 items-start gap-3">
-            <div className="line-clamp-1 min-w-0 flex-1 wrap-anywhere text-sm font-semibold leading-snug">
+            <button
+              type="button"
+              onClick={() => onPreview(s)}
+              className="line-clamp-1 min-w-0 flex-1 rounded-sm text-left text-sm font-semibold leading-snug wrap-anywhere transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              title={displayTitle}
+            >
               <Hl text={displayTitle} q={query} />
-            </div>
+            </button>
             <Tooltip>
               <TooltipTrigger asChild>
                 <span
@@ -211,7 +220,15 @@ export const SessionCard = memo(function SessionCard({
                 onSetOrigin={onSetArchiveOrigin ? (origin) => onSetArchiveOrigin(s, origin) : undefined}
               />
             )}
-            <ProviderBadge provider={s.provider} />
+            {showProviderBadge && <ProviderBadge provider={s.provider} />}
+            {agStoreKind && (
+              <Badge
+                variant="outline"
+                className="h-5 px-1.5 text-[11px] font-normal text-muted-foreground"
+              >
+                {agStoreKind === "cli" ? "CLI" : "桌面端"}
+              </Badge>
+            )}
             {s.conversion_origin && <ConversionOriginBadge origin={s.conversion_origin} />}
             {forkSourceId && (
               <Tooltip>
@@ -256,9 +273,9 @@ export const SessionCard = memo(function SessionCard({
                   </Badge>
                 </TooltipTrigger>
                 <TooltipContent>
-                  model_provider（threads）
+                  模型服务商：{overlay.provider}
                   {currentProvider && overlay.provider !== currentProvider
-                    ? ` · 当前 provider: ${currentProvider}`
+                    ? ` · 当前配置：${currentProvider}`
                     : ""}
                 </TooltipContent>
               </Tooltip>
@@ -302,24 +319,33 @@ export const SessionCard = memo(function SessionCard({
               </Tooltip>
             )}
             {syncAction && (
-              <Badge
-                variant="outline"
-                aria-disabled={syncBlocked}
-                className={cn(
-                  "h-5 gap-1 border-blue-500/40 px-1.5 text-[11px] font-normal text-blue-600",
-                  syncBlocked
-                    ? "cursor-not-allowed opacity-60"
-                    : "cursor-pointer hover:bg-blue-500/10",
-                )}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (syncBlocked) return;
-                  onClone?.(s);
-                }}
-              >
-                <RotateCw className={cn("h-3 w-3", syncing && "animate-spin")} />
-                {syncing ? "同步中…" : syncAction}
-              </Badge>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant="outline"
+                    aria-disabled={syncBlocked}
+                    className={cn(
+                      "h-5 gap-1 border-blue-500/40 px-1.5 text-[11px] font-normal text-blue-600",
+                      syncBlocked
+                        ? "cursor-not-allowed opacity-60"
+                        : "cursor-pointer hover:bg-blue-500/10",
+                    )}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (syncBlocked) return;
+                      onClone?.(s);
+                    }}
+                  >
+                    <RotateCw className={cn("h-3 w-3", syncing && "animate-spin")} />
+                    {syncing ? "同步中…" : syncAction}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {overlay?.clone_state === "resync"
+                    ? "点击修复此会话的本地索引记录"
+                    : `点击原地迁移到 ${currentProvider}（自动备份，保留会话 ID）`}
+                </TooltipContent>
+              </Tooltip>
             )}
             {s.has_backup && (
               <Tooltip>
@@ -355,10 +381,11 @@ export const SessionCard = memo(function SessionCard({
                   variant="ghost"
                   size="sm"
                   onClick={() => onCopyResume(s)}
+                  title={s.resume_command || "复制续聊命令"}
                   className="h-7 gap-1.5 px-2.5 font-normal text-muted-foreground hover:text-foreground"
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  resume
+                  复制续聊
                 </Button>
               )}
               {requiresActivation && (
@@ -401,20 +428,15 @@ export const SessionCard = memo(function SessionCard({
                     : (duplicating ? "Fork 中…" : "完整 Fork")}
                 </Button>
               )}
-              {onBackup && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => onBackup(s)}
-                  className="h-7 gap-1.5 px-2.5 font-normal text-muted-foreground hover:text-foreground"
-                >
-                  <Archive className="h-3.5 w-3.5" />
-                  单条备份
-                </Button>
-              )}
             </div>
 
             <div className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+              {s.provider === "antigravity" && s.logs_count > 0 && (
+                <span className="whitespace-nowrap">{s.logs_count} 步</span>
+              )}
+              {s.provider === "antigravity" && s.logs_count > 0 && (s.tokens_used > 0 || s.rollout_bytes > 0) && (
+                <MetaDot />
+              )}
               {s.tokens_used > 0 && (
                 <span className="whitespace-nowrap">{humanTokens(s.tokens_used)} tok</span>
               )}
@@ -426,7 +448,13 @@ export const SessionCard = memo(function SessionCard({
 
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" size="icon" className="ml-0.5 h-7 w-7 text-muted-foreground hover:text-foreground">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label="更多操作"
+                    title="更多操作"
+                    className="ml-0.5 h-7 w-7 text-muted-foreground hover:text-foreground"
+                  >
                     <MoreHorizontal className="h-4 w-4" />
                   </Button>
                 </DropdownMenuTrigger>
@@ -441,6 +469,12 @@ export const SessionCard = memo(function SessionCard({
                       移动会话目录
                     </DropdownMenuItem>
                   )}
+                  {onBackup && (
+                    <DropdownMenuItem onClick={() => onBackup(s)}>
+                      <Archive className="h-4 w-4" />
+                      单条备份
+                    </DropdownMenuItem>
+                  )}
                   {onExportMarkdown && (
                     <DropdownMenuItem onClick={() => onExportMarkdown(s)}>
                       <FileText className="h-4 w-4" />
@@ -450,7 +484,7 @@ export const SessionCard = memo(function SessionCard({
                   {onConvert && !isSubagent && (
                     <DropdownMenuItem onClick={() => onConvert(s)}>
                       <ArrowLeftRight className="h-4 w-4" />
-                      {s.provider === "codex" ? "转换为 Claude 会话" : "转换为 Codex 会话"}
+                      {convertMenuLabel(s.provider)}
                     </DropdownMenuItem>
                   )}
                   {onOpenFamily && (
@@ -569,6 +603,12 @@ function formatConversionTime(value: string): string {
   return new Date(timestamp).toLocaleString(undefined, { hour12: false });
 }
 
+function convertMenuLabel(provider: SessionSummary["provider"]): string {
+  if (provider === "codex") return "转换为 Claude 会话";
+  if (provider === "claude") return "转换为 Codex 会话";
+  return "转换为其他 Agent 会话";
+}
+
 function subagentLabel(
   s: SessionSummary,
   isSubagent: boolean,
@@ -583,12 +623,14 @@ function subagentLabel(
       title: `OpenCode 子会话 · 父会话 ${openCodeParent[1]}`,
     };
   }
-  const antigravityParent =
-    s.provider === "antigravity" && s.source?.trim().match(/^parent\s*:\s*(.+)$/i);
+  const antigravityParent = s.provider === "antigravity" ? antigravityParentId(s.source) : null;
   if (antigravityParent) {
+    const nickname = s.agent_nickname?.trim();
     return {
-      label: "子会话",
-      title: `Antigravity 子会话 · 父会话 ${antigravityParent[1]}`,
+      label: nickname ? `子会话 · ${nickname}` : "子会话",
+      title: nickname
+        ? `Antigravity 子会话（${nickname}）· 父会话 ${antigravityParent}`
+        : `Antigravity 子会话 · 父会话 ${antigravityParent}`,
     };
   }
   const role = s.agent_role?.trim();

@@ -3,6 +3,7 @@ import { ImageOff, Loader2 } from "lucide-react";
 
 import { api } from "@/lib/api";
 import type { LocalImageAttachment } from "@/lib/messageAttachments";
+import { cn } from "@/lib/utils";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 
 type ImageLoadState =
@@ -10,11 +11,17 @@ type ImageLoadState =
   | { status: "loaded"; src: string }
   | { status: "error"; message: string };
 
-export function LocalImageAttachments({ images }: { images: readonly LocalImageAttachment[] }) {
+export function LocalImageAttachments({
+  images,
+  className,
+}: {
+  images: readonly LocalImageAttachment[];
+  className?: string;
+}) {
   if (images.length === 0) return null;
 
   return (
-    <div className="mb-3 flex flex-wrap justify-end gap-2" aria-label="消息图片">
+    <div className={cn("mb-3 flex flex-wrap justify-end gap-2", className)} aria-label="消息图片">
       {images.map((image) => (
         <LocalImageCard key={image.path} image={image} />
       ))}

@@ -39,6 +39,7 @@ export function ProjectSessionView({
             cwdDisplay={row.group.cwdDisplay}
             sessions={row.group.items}
             open={row.open}
+            selectable={cardProps.selectable}
             onOpenChange={changeProjectOpen}
           />
         ) : (

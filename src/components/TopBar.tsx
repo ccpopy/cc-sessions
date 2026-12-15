@@ -7,6 +7,7 @@ import {
   Clock,
   FileSearch,
   FolderKanban,
+  PanelLeft,
   RefreshCw,
   Trash2,
   X,
@@ -17,6 +18,7 @@ import { SearchInput } from "@/components/SearchInput";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Separator } from "@/components/ui/separator";
+import { useOptionalSidebar } from "@/components/ui/sidebar";
 import { useSelection } from "@/stores/selection";
 import { useView, type View } from "@/stores/view";
 
@@ -45,6 +47,7 @@ export function TopBar({
   children,
 }: Props) {
   const loc = useLocation();
+  const sidebar = useOptionalSidebar();
   const view = useView((s) => s.view);
   const setView = useView((s) => s.setView);
   const sizeSortDirection = useView((s) => s.sizeSortDirection);
@@ -62,16 +65,29 @@ export function TopBar({
       loc.pathname.startsWith("/claude/sessions") ||
       loc.pathname.startsWith("/opencode/sessions") ||
       loc.pathname.startsWith("/cursor/sessions") ||
-      loc.pathname.startsWith("/antigravity/sessions") ||
-      loc.pathname.startsWith("/backups/") ||
-      loc.pathname.startsWith("/codex/backups/") ||
-      loc.pathname.startsWith("/claude/backups/"));
+      loc.pathname.startsWith("/antigravity/sessions"));
 
   const hasSelection = selected.size > 0;
 
   return (
     <header className="relative shrink-0 border-b border-border/60 bg-background/95 after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-gradient-to-r after:from-transparent after:via-border/40 after:to-transparent">
       <div className="flex h-14 min-w-0 items-center gap-2.5 px-4 sm:gap-3 sm:px-6">
+        {sidebar && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => sidebar.setOpenMobile(true)}
+                className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground md:hidden"
+                aria-label="打开导航菜单"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>导航菜单</TooltipContent>
+          </Tooltip>
+        )}
         {title && (
           <div className="flex shrink-0 items-center gap-2.5">
             <span
@@ -110,57 +126,69 @@ export function TopBar({
             )}
             <Tabs value={view} onValueChange={(v) => setView(v as View)} className="shrink-0">
               <TabsList className="h-9">
-                <TabsTrigger
-                  value="time"
-                  className="gap-1.5 px-2.5 text-xs"
-                  aria-label="按时间查看"
-                  title="按时间查看"
-                >
-                  <Clock className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">时间</span>
-                </TabsTrigger>
-                <TabsTrigger
-                  value="project"
-                  className="gap-1.5 px-2.5 text-xs"
-                  aria-label="按项目查看"
-                  title="按项目查看"
-                >
-                  <FolderKanban className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">项目</span>
-                </TabsTrigger>
-                <TabsTrigger
-                  value="size"
-                  className="gap-1.5 px-2.5 text-xs"
-                  onPointerDownCapture={(event) => {
-                    sizePointerStartedActive.current = event.button === 0 && view === "size";
-                  }}
-                  onClick={(event) => {
-                    const shouldToggle =
-                      event.detail === 0
-                        ? view === "size"
-                        : sizePointerStartedActive.current;
-                    sizePointerStartedActive.current = false;
-                    if (shouldToggle) toggleSizeSortDirection();
-                  }}
-                  onPointerCancel={() => {
-                    sizePointerStartedActive.current = false;
-                  }}
-                  title={
-                    view === "size"
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <TabsTrigger
+                      value="time"
+                      className="gap-1.5 px-2.5 text-xs"
+                      aria-label="按时间查看"
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                      <span className="hidden xl:inline">时间</span>
+                    </TabsTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>按时间查看</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <TabsTrigger
+                      value="project"
+                      className="gap-1.5 px-2.5 text-xs"
+                      aria-label="按项目查看"
+                    >
+                      <FolderKanban className="h-3.5 w-3.5" />
+                      <span className="hidden xl:inline">项目</span>
+                    </TabsTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>按项目查看</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <TabsTrigger
+                      value="size"
+                      className="gap-1.5 px-2.5 text-xs"
+                      onPointerDownCapture={(event) => {
+                        sizePointerStartedActive.current = event.button === 0 && view === "size";
+                      }}
+                      onClick={(event) => {
+                        const shouldToggle =
+                          event.detail === 0
+                            ? view === "size"
+                            : sizePointerStartedActive.current;
+                        sizePointerStartedActive.current = false;
+                        if (shouldToggle) toggleSizeSortDirection();
+                      }}
+                      onPointerCancel={() => {
+                        sizePointerStartedActive.current = false;
+                      }}
+                      aria-label={`按大小${sizeSortDirection === "asc" ? "升序" : "降序"}查看`}
+                    >
+                      {sizeSortDirection === "asc" ? (
+                        <ArrowUp01 className="h-3.5 w-3.5" />
+                      ) : (
+                        <ArrowDown10 className="h-3.5 w-3.5" />
+                      )}
+                      <span className="hidden xl:inline">
+                        大小{sizeSortDirection === "asc" ? "升序" : "降序"}
+                      </span>
+                    </TabsTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {view === "size"
                       ? `再次点击切换为大小${sizeSortDirection === "asc" ? "降序" : "升序"}`
-                      : `按大小${sizeSortDirection === "asc" ? "升序" : "降序"}查看`
-                  }
-                  aria-label={`按大小${sizeSortDirection === "asc" ? "升序" : "降序"}查看`}
-                >
-                  {sizeSortDirection === "asc" ? (
-                    <ArrowUp01 className="h-3.5 w-3.5" />
-                  ) : (
-                    <ArrowDown10 className="h-3.5 w-3.5" />
-                  )}
-                  <span className="hidden xl:inline">
-                    大小{sizeSortDirection === "asc" ? "升序" : "降序"}
-                  </span>
-                </TabsTrigger>
+                      : `按大小${sizeSortDirection === "asc" ? "升序" : "降序"}查看`}
+                  </TooltipContent>
+                </Tooltip>
               </TabsList>
             </Tabs>
           </>
@@ -170,10 +198,7 @@ export function TopBar({
           {hasSelection && (
             <div className="flex h-8 items-center gap-0.5 rounded-md border border-emerald-500/30 bg-emerald-500/8 pl-2.5 pr-1 shadow-[inset_0_1px_0_0_hsl(var(--background))] dark:bg-emerald-500/10">
               <span className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                <span aria-hidden="true" className="relative flex h-1.5 w-1.5">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400/60" />
-                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                </span>
+                <span aria-hidden="true" className="inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 已选 <span className="tabular-nums">{selected.size}</span>
               </span>
               <Separator orientation="vertical" className="mx-1 h-4 bg-emerald-500/30" />

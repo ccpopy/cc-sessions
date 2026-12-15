@@ -90,10 +90,7 @@ function CodexRepairRoute() {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const strategy: SwitchStrategy = "follow";
-  const [confirmProjectConfigRepair, setConfirmProjectConfigRepair] = useState(false);
-  const [confirmPrune, setConfirmPrune] = useState<
-    null | "index" | "threads" | "subagents"
-  >(null);
+  const [confirmSubagentPrune, setConfirmSubagentPrune] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const [refreshingAfterRepair, setRefreshingAfterRepair] = useState(false);
   const [providerSyncProgress, setProviderSyncProgress] = useState<ProviderSyncStatus | null>(null);
@@ -289,14 +286,14 @@ function CodexRepairRoute() {
   const showFamilyPruneResult = (report: OrphanPruneReport, preview: boolean) => {
     const action = preview ? "预览：将移除" : "已移除";
     const recovery = report.families_recovered > 0
-      ? `，${preview ? "将恢复" : "已恢复"} ${report.families_recovered} 个可确定当前分支的 family`
+      ? `，${preview ? "将恢复" : "已恢复"} ${report.families_recovered} 个可确定当前分支的会话分支组`
       : "";
     const normalization = report.families_normalized > 0
-      ? `，${preview ? "将校正" : "已校正"} ${report.families_normalized} 个 family 的 active 状态`
+      ? `，${preview ? "将校正" : "已校正"} ${report.families_normalized} 个会话分支组的当前分支状态`
       : "";
-    const message = `${action} ${report.family_branches_removed} 个孤儿分支、${report.families_removed} 个空 family${recovery}${normalization}`;
+    const message = `${action} ${report.family_branches_removed} 个缺失历史分支、${report.families_removed} 个空分支组${recovery}${normalization}`;
     if (report.families_skipped.length > 0) {
-      toast.warning(`${message}；跳过 ${report.families_skipped.length} 个需人工确认的 family`, {
+      toast.warning(`${message}；跳过 ${report.families_skipped.length} 个需人工确认的会话分支组`, {
         description: report.families_skipped.slice(0, 3).join("\n"),
       });
     } else {
@@ -503,7 +500,7 @@ function CodexRepairRoute() {
                       <TooltipContent className="max-w-sm text-xs">
                         扫描所有本地会话文件，重新生成
                         <code>session_index.jsonl</code> 索引文件。适用于：会话列表出现条目遗漏、排序错乱，
-                        或是不小心删除了索引文件的情况。不会修改 Codex Desktop 的项目或目录归属。
+                        或是不小心删除了索引文件的情况。不会修改 Codex App 的项目或目录归属。
                       </TooltipContent>
                     </Tooltip>
 
@@ -539,8 +536,8 @@ function CodexRepairRoute() {
                       <TooltipContent className="max-w-sm text-xs">
                         读取所有的会话文件，将它们的信息批量同步到
                         应用数据库中。
-                        适用于：当你发现左侧边栏的历史会话消失或列表变为空白时，可以使用此功能进行修复。
-                        不会修改 Codex Desktop 的项目或目录归属。
+                        适用于：当你发现 Codex App 左侧边栏的历史会话消失或列表变为空白时，可以使用此功能进行修复。
+                        不会修改 Codex App 的项目或目录归属。
                       </TooltipContent>
                     </Tooltip>
 
@@ -552,30 +549,35 @@ function CodexRepairRoute() {
                           size="sm"
                           variant={dryRun ? "outline" : "destructive"}
                           onClick={() => {
-                            if (dryRun) {
-                              void run("prune_index", async () => {
-                                const r = await api.pruneOrphanEntries({
-                                  codex_dir: codexDir,
-                                  prune_index: true,
-                                  prune_threads: false,
-                                  prune_family: false,
-                                  prune_subagents: false,
-                                  dry_run: true,
-                                });
-                                toast.success(
-                                  `预览：将从 session_index 删除 ${r.index_removed} 行`,
-                                );
+                            void run("prune_index", async () => {
+                              const r = await api.pruneOrphanEntries({
+                                codex_dir: codexDir,
+                                prune_index: true,
+                                prune_threads: false,
+                                prune_family: false,
+                                prune_subagents: false,
+                                dry_run: dryRun,
                               });
-                            } else {
-                              setConfirmPrune("index");
-                            }
+                              toast.success(
+                                dryRun
+                                  ? `预览：将从 session_index 删除 ${r.index_removed} 行`
+                                  : `已从 session_index 删除 ${r.index_removed} 行`,
+                              );
+                              if (!dryRun) {
+                                await refresh(true);
+                              }
+                            });
                           }}
                           disabled={
                             !!running || (diag?.orphan_in_index?.length ?? 0) === 0
                           }
                           className="gap-1.5"
                         >
-                          <Eraser className="h-3.5 w-3.5" />
+                          {running === "prune_index" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Eraser className="h-3.5 w-3.5" />
+                          )}
                           清理索引残留
                           {(diag?.orphan_in_index?.length ?? 0) > 0 && (
                             <Badge
@@ -599,30 +601,40 @@ function CodexRepairRoute() {
                           size="sm"
                           variant={dryRun ? "outline" : "destructive"}
                           onClick={() => {
-                            if (dryRun) {
-                              void run("prune_threads", async () => {
-                                const r = await api.pruneOrphanEntries({
-                                  codex_dir: codexDir,
-                                  prune_index: false,
-                                  prune_threads: true,
-                                  prune_family: false,
-                                  prune_subagents: false,
-                                  dry_run: true,
-                                });
-                                toast.success(
-                                  `预览：将从 threads 表删除 ${r.threads_removed} 行`,
-                                );
+                            void run("prune_threads", async () => {
+                              const r = await api.pruneOrphanEntries({
+                                codex_dir: codexDir,
+                                prune_index: false,
+                                prune_threads: true,
+                                prune_family: false,
+                                prune_subagents: false,
+                                dry_run: dryRun,
                               });
-                            } else {
-                              setConfirmPrune("threads");
-                            }
+                              toast.success(
+                                dryRun
+                                  ? `预览：将从 threads 表删除 ${r.threads_removed} 行`
+                                  : `已从 threads 表删除 ${r.threads_removed} 行`,
+                              );
+                              if (!dryRun && r.desktop_restart_required) {
+                                toast.warning("清理已完成，但 Codex App 列表尚未刷新", {
+                                  description: DESKTOP_DELETE_RESTART_NOTICE,
+                                });
+                              }
+                              if (!dryRun) {
+                                await refresh(true);
+                              }
+                            });
                           }}
                           disabled={
                             !!running || (diag?.orphan_in_threads?.length ?? 0) === 0
                           }
                           className="gap-1.5"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {running === "prune_threads" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
                           清理数据库残留
                           {(diag?.orphan_in_threads?.length ?? 0) > 0 && (
                             <Badge
@@ -636,7 +648,7 @@ function CodexRepairRoute() {
                       </TooltipTrigger>
                       <TooltipContent className="max-w-sm text-xs">
                         仅从应用数据库的 <code>threads</code> 表删除指向已消失会话文件的行，
-                        不会重建，不动索引文件。适合不打算恢复这些会话、只想把左侧边栏清干净的场景。
+                        不会重建，不动索引文件。适合不打算恢复这些会话、只想把 Codex App 左侧边栏清干净的场景。
                       </TooltipContent>
                     </Tooltip>
 
@@ -661,7 +673,7 @@ function CodexRepairRoute() {
                                 );
                               });
                             } else {
-                              setConfirmPrune("subagents");
+                              setConfirmSubagentPrune(true);
                             }
                           }}
                           disabled={
@@ -790,7 +802,12 @@ function CodexRepairRoute() {
                                 );
                               });
                             } else {
-                              setConfirmProjectConfigRepair(true);
+                              void run("project_config_repair", async () => {
+                                const r = await api.repairProjectConfigs(codexDir, false);
+                                const suffix = r.errors.length > 0 ? `，失败 ${r.errors.length} 个` : "";
+                                toast.success(`已修复 ${r.repaired_count} 个项目配置${suffix}`);
+                                await refresh(true);
+                              });
                             }
                           }}
                           disabled={
@@ -798,7 +815,11 @@ function CodexRepairRoute() {
                           }
                           className="gap-1.5"
                         >
-                          <Wrench className="h-3.5 w-3.5" />
+                          {running === "project_config_repair" || running === "project_config_preview" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wrench className="h-3.5 w-3.5" />
+                          )}
                           {dryRun ? "预览项目配置修复" : "修复项目 config.toml"}
                           {(projectConfig?.repairable_count ?? 0) > 0 && (
                             <Badge
@@ -939,7 +960,7 @@ function CodexRepairRoute() {
                         <button type="button" aria-label="查看说明" className="inline-flex shrink-0"><Info className="h-3.5 w-3.5 text-muted-foreground" /></button>
                       </TooltipTrigger>
                       <TooltipContent className="max-w-sm text-xs">
-                        检查 family 中各分支的 rollout 是否存在，并对已固化 sha256
+                        检查会话分支组中各历史分支的会话文件是否存在，并对已固化 sha256
                         的归档分支做 sha256 + 行数校验（未固化的分支只检查存在性，
                         不计入结果）。文件被外部改过或丢失时会在这里亮红。
                       </TooltipContent>
@@ -1007,7 +1028,7 @@ function CodexRepairRoute() {
                               className="ml-auto gap-1.5"
                             >
                               <Eraser className="h-3.5 w-3.5" />
-                              清理 family 残留
+                              清理分支组残留
                               {familyCleanupCount > 0 && (
                                 <Badge
                                   variant="outline"
@@ -1019,19 +1040,19 @@ function CodexRepairRoute() {
                             </Button>
                           </TooltipTrigger>
                           <TooltipContent className="max-w-sm text-xs">
-                            修复 <code>session_family.json</code> 中可安全确定的残留：移除缺失分支或空
-                            family，并在唯一可判断时恢复 active_id、root 与分支状态。不会改写任何现存
-                            rollout JSONL；无法唯一判断的 family 只会报告。
+                            修复 <code>session_family.json</code> 中可安全确定的残留：移除缺失历史分支或空
+                            分支组，并在唯一可判断时恢复当前分支与状态。不会改写任何现存会话文件；
+                            无法唯一判断的分支组只会报告。
                           </TooltipContent>
                         </Tooltip>
                       </div>
                       {(familyCleanupCount > 0 || familyPrunePreview.families_skipped.length > 0) && (
                         <div className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
-                          可自动处理：{familyPrunePreview.family_branches_removed} 个缺失分支、
-                          {familyPrunePreview.families_removed} 个空 family、恢复 {familyPrunePreview.families_recovered} 个
-                          active_id、校正 {familyPrunePreview.families_normalized} 个状态
+                          可自动处理：{familyPrunePreview.family_branches_removed} 个缺失历史分支、
+                          {familyPrunePreview.families_removed} 个空分支组、恢复 {familyPrunePreview.families_recovered} 个
+                          当前分支、校正 {familyPrunePreview.families_normalized} 个状态
                           {familyPrunePreview.families_skipped.length > 0 && (
-                            <>；另有 {familyPrunePreview.families_skipped.length} 个 family 无法唯一判断，需人工检查</>
+                            <>；另有 {familyPrunePreview.families_skipped.length} 个分支组无法唯一判断，需人工检查</>
                           )}
                         </div>
                       )}
@@ -1044,10 +1065,10 @@ function CodexRepairRoute() {
                             <thead className="text-left">
                               <tr>
                                 <th className="sticky top-0 z-10 border-b bg-muted px-2 py-1">
-                                  对话分组(family)
+                                  会话分支组
                                 </th>
                                 <th className="sticky top-0 z-10 border-b bg-muted px-2 py-1">
-                                  发展分支(branch)
+                                  历史分支
                                 </th>
                                 <th className="sticky top-0 z-10 border-b bg-muted px-2 py-1">
                                   状态
@@ -1190,73 +1211,15 @@ function CodexRepairRoute() {
       </ScrollArea>
 
       <AlertDialog
-        open={confirmProjectConfigRepair}
-        onOpenChange={setConfirmProjectConfigRepair}
+        open={confirmSubagentPrune}
+        onOpenChange={setConfirmSubagentPrune}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              修复 {projectConfig?.repairable_count ?? 0} 个项目级 Codex 配置
-            </AlertDialogTitle>
+            <AlertDialogTitle>清理孤儿子代理</AlertDialogTitle>
             <AlertDialogDescription>
-              将更新项目 <code>.codex/config.toml</code> 中的{" "}
-              <code>default_wait_timeout_ms</code>，保留 min/max 边界值。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                setConfirmProjectConfigRepair(false);
-                void run("project_config_repair", async () => {
-                  const r = await api.repairProjectConfigs(codexDir, false);
-                  const suffix = r.errors.length > 0 ? `，失败 ${r.errors.length} 个` : "";
-                  toast.success(`已修复 ${r.repaired_count} 个项目配置${suffix}`);
-                  await refresh(true);
-                });
-              }}
-            >
-              确认修复
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-
-      <AlertDialog
-        open={confirmPrune !== null}
-        onOpenChange={(o) => {
-          if (!o) setConfirmPrune(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmPrune === "index"
-                ? "清理索引残留"
-                : confirmPrune === "threads"
-                  ? "清理数据库残留"
-                  : "清理孤儿子代理"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirmPrune === "index" ? (
-                <>
-                  即将从 <code>session_index.jsonl</code> 删除{" "}
-                  <b>{diag?.orphan_in_index.length ?? 0}</b> 行。这些条目指向的会话文件已经不存在，
-                  删除后不可撤销。
-                </>
-              ) : confirmPrune === "threads" ? (
-                <>
-                  即将从应用数据库的 <code>threads</code> 表删除{" "}
-                  <b>{diag?.orphan_in_threads.length ?? 0}</b> 行。这些条目指向的会话文件已经不存在，
-                  删除后不可撤销。
-                </>
-              ) : (
-                <>
-                  将永久删除 <b>{diag?.orphan_subagent_count ?? 0}</b> 个孤儿子代理及其后代的
-                  会话文件、数据库记录和关系记录。此操作不可撤销。
-                </>
-              )}
+              将永久删除 <b>{diag?.orphan_subagent_count ?? 0}</b> 个孤儿子代理及其后代的
+              会话文件、数据库记录和关系记录。此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1264,33 +1227,19 @@ function CodexRepairRoute() {
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               onClick={() => {
-                const kind = confirmPrune;
-                setConfirmPrune(null);
-                if (!kind) return;
-                const runKey =
-                  kind === "index"
-                    ? "prune_index"
-                    : kind === "threads"
-                      ? "prune_threads"
-                      : "prune_subagents";
-                void run(runKey, async () => {
+                setConfirmSubagentPrune(false);
+                void run("prune_subagents", async () => {
                   const r = await api.pruneOrphanEntries({
                     codex_dir: codexDir,
-                    prune_index: kind === "index",
-                    prune_threads: kind === "threads",
+                    prune_index: false,
+                    prune_threads: false,
                     prune_family: false,
-                    prune_subagents: kind === "subagents",
+                    prune_subagents: true,
                     dry_run: false,
                   });
-                  if (kind === "index") {
-                    toast.success(`已从 session_index 删除 ${r.index_removed} 行`);
-                  } else if (kind === "threads") {
-                    toast.success(`已从 threads 表删除 ${r.threads_removed} 行`);
-                  } else {
-                    toast.success(`已删除 ${r.subagents_removed} 个孤儿子代理会话`);
-                  }
+                  toast.success(`已删除 ${r.subagents_removed} 个孤儿子代理会话`);
                   if (r.desktop_restart_required) {
-                    toast.warning("清理已完成，但 Desktop 列表尚未刷新", {
+                    toast.warning("清理已完成，但 Codex App 列表尚未刷新", {
                       description: DESKTOP_DELETE_RESTART_NOTICE,
                     });
                   }
@@ -1298,7 +1247,7 @@ function CodexRepairRoute() {
                 });
               }}
             >
-               确认清理
+              确认清理
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1316,7 +1265,6 @@ function ClaudeRepairRoute() {
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const [dryRun, setDryRun] = useState(false);
-  const [confirmPrune, setConfirmPrune] = useState(false);
   const [guiDryRun, setGuiDryRun] = useState(false);
   const repairGeneration = useRef(0);
   const refreshMounted = useRef(false);
@@ -1470,21 +1418,26 @@ function ClaudeRepairRoute() {
                     size="sm"
                     variant={dryRun ? "outline" : "destructive"}
                     onClick={() => {
-                      if (dryRun) {
-                        void run("claude_history_prune_preview", async () => {
-                          const result = await api.pruneClaudeHistoryOrphans(claudeDir, true);
-                          toast.success(
-                            `预览：将从 Claude history 删除 ${result.removed_rows} 行`,
-                          );
-                        });
-                      } else {
-                        setConfirmPrune(true);
-                      }
+                      void run(dryRun ? "claude_history_prune_preview" : "claude_history_prune", async () => {
+                        const result = await api.pruneClaudeHistoryOrphans(claudeDir, dryRun);
+                        toast.success(
+                          dryRun
+                            ? `预览：将从 Claude history 删除 ${result.removed_rows} 行`
+                            : `已从 Claude history 删除 ${result.removed_rows} 行`,
+                        );
+                        if (!dryRun) {
+                          await refresh();
+                        }
+                      });
                     }}
                     disabled={!!running || (report?.orphan_rows ?? 0) === 0}
                     className="gap-1.5"
                   >
-                    <Eraser className="h-3.5 w-3.5" />
+                    {running === "claude_history_prune" || running === "claude_history_prune_preview" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Eraser className="h-3.5 w-3.5" />
+                    )}
                     清理 Claude history 残留
                     {(report?.orphan_rows ?? 0) > 0 && (
                       <Badge
@@ -1610,36 +1563,6 @@ function ClaudeRepairRoute() {
           )}
         </div>
       </ScrollArea>
-
-      <AlertDialog open={confirmPrune} onOpenChange={setConfirmPrune}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>清理 Claude history 残留</AlertDialogTitle>
-            <AlertDialogDescription>
-              即将从 <code>{report?.history_path ?? "history.jsonl"}</code> 删除{" "}
-              <b>{report?.orphan_rows ?? 0}</b> 行。这些行引用的 Claude 会话文件已经不存在，
-              删除后不可撤销。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => {
-                setConfirmPrune(false);
-                void run("claude_history_prune", async () => {
-                  const result = await api.pruneClaudeHistoryOrphans(claudeDir, false);
-                  toast.success(`已从 Claude history 删除 ${result.removed_rows} 行`);
-                  await refresh();
-                });
-              }}
-            >
-              确认清理
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
     </>
   );
 }
@@ -1861,8 +1784,11 @@ function CursorRepairRoute() {
                   </Button>
                   <Button
                     size="sm"
-                    variant="destructive"
-                    onClick={() => setConfirmPrune("prune")}
+                    variant={chosenDestructive ? "destructive" : "default"}
+                    onClick={() => {
+                      if (chosenDestructive) setConfirmPrune("prune");
+                      else void prune(false, false);
+                    }}
                     disabled={busy || chosen.length === 0}
                     className="gap-1.5"
                   >
@@ -1875,12 +1801,19 @@ function CursorRepairRoute() {
                   </Button>
                   <Button
                     size="sm"
-                    variant="destructive"
-                    onClick={() => setConfirmPrune("prune_compact")}
+                    variant={chosenDestructive ? "destructive" : "outline"}
+                    onClick={() => {
+                      if (chosenDestructive) setConfirmPrune("prune_compact");
+                      else void prune(false, true);
+                    }}
                     disabled={busy || chosen.length === 0}
                     className="gap-1.5"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {running || compacting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
                     清理并压缩数据库
                   </Button>
                   <Separator orientation="vertical" className="h-6" />

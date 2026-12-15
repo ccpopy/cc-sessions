@@ -19,7 +19,7 @@ const { useSettings } = await import("../stores/settings");
 import type { AppUpdateInfo, Settings } from "../lib/api";
 
 const initial: Settings = {
-  codex_dir: "codex", codex_sqlite_dir: "", claude_dir: "claude", opencode_dir: "opencode", cursor_dir: "cursor", antigravity_dir: "antigravity",
+  codex_dir: "codex", codex_sqlite_dir: "", claude_dir: "claude", opencode_dir: "opencode", cursor_dir: "cursor", antigravity_dir: "antigravity", antigravity_app_dir: "",
   backup_dir: "backup", open_command: "", refresh_interval_ms: 1000,
   preview_only_messages: true, preview_collapse_process: true,
   update_network: { proxy_url: "", download_mirror: "" },
@@ -158,5 +158,28 @@ test("Web UI does not offer desktop-only proxy settings", async (t) => {
   try {
     assert.equal(document.querySelector('input[aria-label="更新代理地址"]'), null);
     assert.equal(document.querySelector('input[aria-label="下载加速地址"]'), null);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("Antigravity app directory saves trimmed path and clearing resets validation", async (t) => {
+  let saved = structuredClone(initial);
+  const validated: string[] = [];
+  t.mock.method(api, "saveSettings", async (settings: Settings) => { saved = structuredClone(settings); });
+  t.mock.method(api, "getSettings", async () => structuredClone(saved));
+  const root = await mount(t);
+  t.mock.method(api, "validateAntigravityDir", async (path: string) => {
+    validated.push(path);
+    return { valid: true, has_state_db: false, has_sessions: true, threads_count: path === "D:\\ag-app" ? 7 : 2 };
+  });
+  try {
+    await fill("Antigravity 桌面端目录（可选）", "  D:\\ag-app  ");
+    await act(async () => { await new Promise((r) => setTimeout(r, 320)); });
+    assert.ok(validated.includes("D:\\ag-app"));
+    assert.ok(document.body.textContent?.includes("有效 · 7 个会话"));
+    await act(async () => button("保存设置").click());
+    assert.equal(saved.antigravity_app_dir, "D:\\ag-app");
+    await fill("Antigravity 桌面端目录（可选）", "");
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    assert.equal(document.body.textContent?.includes("有效 · 7 个会话"), false);
   } finally { await act(async () => root.unmount()); }
 });

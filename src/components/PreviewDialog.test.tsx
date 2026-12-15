@@ -475,30 +475,143 @@ test("branch completion does not close a newer preview after navigation", async 
   } finally { await act(async () => root.unmount()); }
 });
 
-test("history undo is direct while restoring a snapshot retains overwrite confirmation", async () => {
+test("history undo and snapshot restore run directly without a nested confirmation", async () => {
   const { PreviewEditHistoryDialog } = await import("./PreviewEditHistoryDialog");
   const history = { entries: [], snapshots: [{ name: "original.jsonl", created_at: "2026-01-01T00:00:00Z" }],
     undo_available: true, restore_available: true, undo_blocked_reason: null, pending_operation: null } as unknown as import("../lib/api").EditHistory;
   let undos = 0;
   const restores: string[] = [];
   const root = createRoot(document.getElementById("root")!);
-  const button = (text: string) => [...document.querySelectorAll("button")].find(item => item.textContent === text)!;
+  const button = (text: string) => [...document.querySelectorAll("button")].find(item => item.textContent?.trim() === text)!;
   try {
     await act(async () => root.render(<PreviewEditHistoryDialog open history={history} mutating={false}
       onOpenChange={() => {}} onUndo={() => undos++} onRestore={name => restores.push(name)} blockedReason={null}
       onReconcile={() => {}} onDismissConflict={() => {}} />));
+    assert.match(document.body.textContent ?? "", /自动备份当前版本/);
     await act(async () => button("撤销最近一次").click());
     assert.equal(undos, 1);
     assert.equal(document.querySelector('[role="alertdialog"]'), null);
     await act(async () => button("还原").click());
-    assert.deepEqual(restores, []);
-    assert.match(document.querySelector('[role="alertdialog"]')!.textContent!, /覆盖当前会话/);
-    await act(async () => button("取消").click());
-    assert.deepEqual(restores, []);
-    await act(async () => button("还原").click());
-    await act(async () => button("还原快照").click());
+    assert.equal(document.querySelector('[role="alertdialog"]'), null, "snapshot restore is reversible and should not stack a second confirmation");
     assert.deepEqual(restores, ["original.jsonl"]);
+    await act(async () => root.render(<PreviewEditHistoryDialog open history={history} mutating
+      onOpenChange={() => {}} onUndo={() => undos++} onRestore={name => restores.push(name)} blockedReason={null}
+      onReconcile={() => {}} onDismissConflict={() => {}} />));
+    assert.equal(button("还原").disabled, true);
   } finally { await act(async () => root.unmount()); }
+});
+
+test("preview hides technical source tags in dialogue mode, renders tool images, and expands Antigravity system/checkpoint events", async (t) => {
+  const payload = {
+    store: "app",
+    root: "/tmp/ag",
+    transcript: "/tmp/ag/brain/main-1/transcript_full.jsonl",
+    session: "main-1",
+  };
+  const encoded = btoa(JSON.stringify(payload)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const locator = `antigravity:${encoded}`;
+  const events: PreviewEvent[] = [
+    {
+      index: 0,
+      role: "user",
+      kind: "user_message",
+      timestamp: "",
+      text_summary: "hello",
+      raw: { type: "event_msg", payload: { type: "user_message", message: "hello" } },
+    },
+    {
+      index: 1,
+      role: "assistant",
+      kind: "message",
+      timestamp: "",
+      text_summary: "world",
+      raw: { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "world" }] } },
+    },
+    {
+      index: 2,
+      role: "tool_result",
+      kind: "tool_result",
+      timestamp: "",
+      text_summary: "screenshot captured",
+      raw: { antigravity: { media: [{ name: "shot.png", path: "/tmp/ag/shot.png", mime_type: "image/png" }] } },
+    },
+    {
+      index: 3,
+      role: "meta",
+      kind: "system_message",
+      timestamp: "",
+      text_summary: "system guidance",
+      raw: { content: "Detailed Antigravity system instructions body" },
+    },
+  ];
+  t.mock.method(api, "previewPage", async () => ({ events, capability: null }));
+  t.mock.method(api, "previewUserPrompts", async () => ({ total_events: events.length, prompts: [] }));
+  t.mock.method(api, "readPreviewImage", async () => ({ data_url: "data:image/png;base64,iVBORw0KGgo=", mime_type: "image/png" }));
+
+  const mainSession = {
+    provider: "antigravity",
+    id: "main-1",
+    rollout_path: locator,
+    cwd: "/workspace",
+    title: "Antigravity 主会话",
+    source: "app",
+    logs_count: 4,
+  } as SessionSummary;
+  const subSession = {
+    provider: "antigravity",
+    id: "sub-1",
+    rollout_path: "antigravity:sub",
+    cwd: "/workspace",
+    title: "子任务",
+    source: "parent:main-1",
+    agent_nickname: "researcher",
+    logs_count: 2,
+  } as SessionSummary;
+
+  const root = createRoot(document.getElementById("root")!);
+  try {
+    await act(async () => root.render(
+      <PreviewDialog
+        open
+        onOpenChange={() => {}}
+        session={mainSession}
+        allSessions={[mainSession, subSession]}
+      />,
+    ));
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+    const textOnlyMsg = document.body.textContent ?? "";
+    assert.equal(textOnlyMsg.includes("event_msg/user_message"), false, "dialogue mode hides raw event source badges");
+    assert.ok(textOnlyMsg.includes("助手"), "assistant role label is localized");
+    assert.ok(document.querySelector('section[aria-label="子会话概览"]'), "Antigravity subagent overview renders");
+
+    // Switch off onlyMsg to view tool images, expanded subagents, and expandable meta events
+    const onlyMsgSwitch = document.getElementById("only-msg");
+    assert.ok(onlyMsgSwitch, "missing only-msg switch");
+    await act(async () => onlyMsgSwitch.click());
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+    assert.ok(document.body.textContent?.includes("researcher"), "Antigravity subagent nickname expands in full mode");
+    assert.ok(document.querySelector('img[alt="shot.png"]'), "ToolBubble should render LocalImageAttachments");
+    const sysButton = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("系统指令"));
+    assert.ok(sysButton, "system_message MetaLine should be expandable");
+    await act(async () => sysButton.click());
+    assert.ok(document.body.textContent?.includes("Detailed Antigravity system instructions body"));
+
+    // Open toolbar overflow menu to verify Antigravity artifacts action & session info decoded path
+    const moreButton = document.querySelector<HTMLButtonElement>('button[aria-label="更多"]');
+    assert.ok(moreButton, "missing 更多 button");
+    await act(async () => {
+      moreButton.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.ok(document.body.textContent?.includes("打开产物目录"), "Antigravity preview exposes artifacts folder action");
+    const infoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent?.includes("会话信息")) as HTMLElement | undefined;
+    assert.ok(infoItem, "missing 会话信息 menuitem");
+    await act(async () => infoItem.click());
+    const infoText = document.body.textContent ?? "";
+    assert.ok(infoText.includes("/tmp/ag/brain/main-1/transcript_full.jsonl"));
+    assert.equal(infoText.includes(locator), false, "raw antigravity base64 locator should not be shown as path");
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 test.after(() => dom.window.close());

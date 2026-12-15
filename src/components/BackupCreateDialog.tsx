@@ -15,6 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { api, type SessionProvider, type SessionSummary } from "@/lib/api";
 import { humanBytes } from "@/lib/format";
+import { sessionDisplayTitle } from "@/lib/sessionText";
 import { useSettings } from "@/stores/settings";
 import { toast } from "sonner";
 import { sessionIdentityKey } from "@/lib/sessionIdentity";
@@ -93,7 +94,16 @@ export function BackupCreateDialog({ open, onOpenChange, provider, sessions, onD
         <div className="min-w-0 space-y-4 overflow-auto pr-1">
           <div className="space-y-2">
             <Label htmlFor="backup-name">备份名</Label>
-            <Input id="backup-name" value={name} onChange={(e) => setName(e.target.value)} />
+            <Input
+              id="backup-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && !busy && sessions.length > 0 && name.trim()) {
+                  void submit();
+                }
+              }}
+            />
           </div>
           <div className="space-y-2">
             <Label htmlFor="backup-note">备注（可选）</Label>
@@ -105,14 +115,17 @@ export function BackupCreateDialog({ open, onOpenChange, provider, sessions, onD
               <span>预估 {humanBytes(totalBytes)}</span>
             </div>
             <ul className="max-h-40 min-w-0 space-y-1 overflow-auto text-xs">
-              {sessions.slice(0, 10).map((s) => (
-                <li key={sessionIdentityKey(s)} className="flex min-w-0 items-center gap-2">
-                  <Badge variant="outline" className="h-4 shrink-0 px-1.5 font-mono text-[10px]">
-                    {s.id.slice(0, 8)}
-                  </Badge>
-                  <span className="min-w-0 truncate">{s.title || "(无标题)"}</span>
-                </li>
-              ))}
+              {sessions.slice(0, 10).map((s) => {
+                const displayTitle = sessionDisplayTitle(s.title, s.first_user_message);
+                return (
+                  <li key={sessionIdentityKey(s)} className="flex min-w-0 items-center gap-2">
+                    <Badge variant="outline" className="h-4 shrink-0 px-1.5 font-mono text-[10px]">
+                      {s.id.slice(0, 8)}
+                    </Badge>
+                    <span className="min-w-0 truncate" title={displayTitle}>{displayTitle}</span>
+                  </li>
+                );
+              })}
               {sessions.length > 10 && (
                 <li className="text-muted-foreground">…还有 {sessions.length - 10} 条</li>
               )}

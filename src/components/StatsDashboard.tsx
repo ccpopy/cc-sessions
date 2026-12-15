@@ -32,6 +32,7 @@ import {
   type TimeseriesPoint,
 } from "@/lib/api";
 import { humanTokens } from "@/lib/format";
+import { accentDot } from "@/lib/providerTheme";
 import { cn } from "@/lib/utils";
 import { useSettings } from "@/stores/settings";
 import { useTheme } from "@/stores/theme";
@@ -122,9 +123,9 @@ export function StatsDashboard() {
           ? settings.opencode_dir
           : provider === "cursor"
             ? settings.cursor_dir
-            : provider === "antigravity"
-              ? settings.antigravity_dir
-              : settings.codex_dir;
+            : provider === "codex"
+              ? settings.codex_dir
+              : "auto";
     if (!requiredDir) {
       setLoading(false);
       setError(
@@ -134,9 +135,7 @@ export function StatsDashboard() {
             ? "尚未配置 OpenCode 数据目录"
             : provider === "cursor"
               ? "尚未配置 Cursor 用户数据目录"
-              : provider === "antigravity"
-                ? "尚未配置 Antigravity CLI 目录"
-                : "尚未配置 Codex 目录",
+              : "尚未配置 Codex 目录",
       );
       return;
     }
@@ -149,6 +148,7 @@ export function StatsDashboard() {
       opencode_dir: settings.opencode_dir,
       cursor_dir: settings.cursor_dir,
       antigravity_dir: settings.antigravity_dir,
+      antigravity_app_dir: settings.antigravity_app_dir || undefined,
       from_ts: from,
       to_ts: to,
       cwd_filter: [] as string[],
@@ -184,6 +184,7 @@ export function StatsDashboard() {
     settings?.opencode_dir,
     settings?.cursor_dir,
     settings?.antigravity_dir,
+    settings?.antigravity_app_dir,
     provider,
     range,
     bucket,
@@ -840,17 +841,8 @@ function DashboardCard({
 }
 
 function ProviderDot({ provider }: { provider: ProjectStat["provider"] }) {
-  const color =
-    provider === "claude"
-      ? "hsl(var(--provider-claude))"
-      : provider === "opencode"
-        ? "hsl(var(--provider-opencode))"
-        : provider === "cursor"
-          ? "hsl(var(--provider-cursor))"
-          : provider === "antigravity"
-            ? "hsl(var(--provider-antigravity))"
-            : "hsl(var(--provider-codex))";
-  return <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: color }} />;
+  const key = provider && provider in accentDot ? provider : "codex";
+  return <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", accentDot[key])} />;
 }
 
 function Legend({ color, label }: { color: string; label: string }) {

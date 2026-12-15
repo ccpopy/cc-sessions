@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import {
   Dialog,
@@ -32,6 +32,10 @@ export function DangerDialog({
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setErr(null);
+  }, [open]);
 
   const onClick = async (e: React.MouseEvent) => {
     e.preventDefault();

@@ -9,8 +9,8 @@ export type EmbeddedTranscriptPrompt = {
   transcript: string;
 };
 
-export function parseEmbeddedTranscriptPrompt(text: string): EmbeddedTranscriptPrompt | null {
-  const normalized = text.replace(/\r\n/g, "\n").trim();
+export function parseEmbeddedTranscriptPrompt(text: string | null | undefined): EmbeddedTranscriptPrompt | null {
+  const normalized = (text ?? "").replace(/\r\n/g, "\n").trim();
   if (!normalized.includes("TRANSCRIPT START")) return null;
   if (!normalized.startsWith(AUTO_REVIEW_PREFIX)) return null;
 
@@ -26,20 +26,23 @@ export function parseEmbeddedTranscriptPrompt(text: string): EmbeddedTranscriptP
   };
 }
 
-export function sessionDisplayPreview(text: string): string {
-  const embedded = parseEmbeddedTranscriptPrompt(text);
-  if (embedded) return embedded.request || text;
-  const replies = parseUserQuestionReply(text);
+export function sessionDisplayPreview(text: string | null | undefined): string {
+  const safeText = text ?? "";
+  const embedded = parseEmbeddedTranscriptPrompt(safeText);
+  if (embedded) return embedded.request || safeText;
+  const replies = parseUserQuestionReply(safeText);
   if (replies) return replies.map(reply => reply.answer || "（未填写回答）").join("；");
-  const message = parseUserMessageAttachments(text);
+  const message = parseUserMessageAttachments(safeText);
   return message.hasWrapper
-    ? message.markdown || [...message.images, ...message.files].map(file => file.name).join("、") || text
-    : text;
+    ? message.markdown || [...message.images, ...message.files].map(file => file.name).join("、") || safeText
+    : safeText;
 }
 
-export function sessionDisplayTitle(title: string, firstUserMessage: string): string {
-  const embedded = parseEmbeddedTranscriptPrompt(firstUserMessage) ?? parseEmbeddedTranscriptPrompt(title);
-  if (!embedded) return title || firstUserMessage || "(无标题)";
+export function sessionDisplayTitle(title: string | null | undefined, firstUserMessage?: string | null): string {
+  const safeTitle = title ?? "";
+  const safeFirst = firstUserMessage ?? "";
+  const embedded = parseEmbeddedTranscriptPrompt(safeFirst) ?? parseEmbeddedTranscriptPrompt(safeTitle);
+  if (!embedded) return safeTitle || safeFirst || "(无标题)";
 
   const request = singleLine(embedded.request);
   return request ? `自动评审：${request}` : "自动评审会话";

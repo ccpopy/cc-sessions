@@ -15,6 +15,7 @@ type Props = {
   cwdDisplay: string;
   sessions: SessionSummary[];
   open: boolean;
+  selectable?: boolean;
   onOpenChange: (cwd: string, open: boolean) => void;
 };
 
@@ -23,6 +24,7 @@ export const ProjectGroupHeader = memo(function ProjectGroupHeader({
   cwdDisplay,
   sessions,
   open,
+  selectable = true,
   onOpenChange,
 }: Props) {
   const ids = useMemo(() => sessions.map(sessionIdentity), [sessions]);
@@ -81,17 +83,19 @@ export const ProjectGroupHeader = memo(function ProjectGroupHeader({
           )}
         />
       </button>
-      <Button
-        variant="ghost"
-        size="sm"
-        onClick={() => {
-          if (allSelected) removeMany(ids);
-          else addMany(ids);
-        }}
-        className="h-8 shrink-0"
-      >
-        {allSelected ? "全不选" : someSelected ? "补全选" : "全选"}
-      </Button>
+      {selectable && (
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            if (allSelected) removeMany(ids);
+            else addMany(ids);
+          }}
+          className="h-8 shrink-0"
+        >
+          {allSelected ? "全不选" : someSelected ? "补全选" : "全选"}
+        </Button>
+      )}
     </div>
   );
 });

@@ -16,6 +16,7 @@ type Props = {
   onCopySessionId: () => void | Promise<void>;
   onCopyResume: () => void | Promise<void>;
   onRevealDirectory: () => void | Promise<void>;
+  onRevealArtifacts?: () => void | Promise<void>;
   onOpenEditHistory: () => void;
   onCopyPath: () => void | Promise<void>;
   onRefresh: () => void;
@@ -30,6 +31,7 @@ export function PreviewToolbarActions({
   onCopySessionId,
   onCopyResume,
   onRevealDirectory,
+  onRevealArtifacts,
   onOpenEditHistory,
   onCopyPath,
   onRefresh,
@@ -62,13 +64,19 @@ export function PreviewToolbarActions({
               {canCopyResume && (
                 <DropdownMenuItem onSelect={() => void onCopyResume()}>
                   <Copy className="h-4 w-4" />
-                  复制 resume
+                  复制续聊
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onSelect={() => void onRevealDirectory()}>
                 <FolderOpen className="h-4 w-4" />
-                打开目录
+                打开项目目录
               </DropdownMenuItem>
+              {onRevealArtifacts && (
+                <DropdownMenuItem onSelect={() => void onRevealArtifacts()}>
+                  <FolderOpen className="h-4 w-4" />
+                  打开产物目录
+                </DropdownMenuItem>
+              )}
             </>
           )}
           <DropdownMenuItem onSelect={() => void onCopyPath()}>

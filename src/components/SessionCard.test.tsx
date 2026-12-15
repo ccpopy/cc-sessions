@@ -83,3 +83,68 @@ test("Codex cards display native activity even when the record was updated today
     assert.notEqual(time.textContent, relativeTime(now));
   } finally { await act(async () => root.unmount()); }
 });
+
+test("clicking the session title opens preview without toggling card selection, and ProviderBadge is hidden by default", async () => {
+  let previews = 0;
+  let toggles = 0;
+  const root = createRoot(document.getElementById("root")!);
+  try {
+    await act(async () => root.render(<TooltipProvider><SessionCard
+      s={session} selected={false} onToggleSelect={() => { toggles++; }}
+      onPreview={() => { previews++; }} onCopyResume={() => {}} onRevealCwd={() => {}}
+      overlay={overlay}
+    /></TooltipProvider>));
+    assert.equal(document.body.textContent?.includes("Codex"), false, "single-provider list hides redundant ProviderBadge");
+    const titleButton = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("同名会话"))!;
+    assert.ok(titleButton, "title should be an interactive button");
+    await act(async () => titleButton.click());
+    assert.equal(previews, 1);
+    assert.equal(toggles, 0);
+
+    await act(async () => root.render(<TooltipProvider><SessionCard
+      s={session} selected={false} showProviderBadge onToggleSelect={() => {}}
+      onPreview={() => {}} onCopyResume={() => {}} onRevealCwd={() => {}}
+      overlay={overlay}
+    /></TooltipProvider>));
+    assert.equal(document.body.textContent?.includes("Codex"), true, "mixed-provider context can opt in to ProviderBadge");
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("Antigravity cards show store kind, step count, and subagent nickname", async () => {
+  const root = createRoot(document.getElementById("root")!);
+  try {
+    await act(async () => root.render(<TooltipProvider><SessionCard
+      s={{
+        ...session,
+        provider: "antigravity",
+        source: "app",
+        logs_count: 14,
+      }}
+      selected={false}
+      selectable={false}
+      onToggleSelect={() => {}}
+      onPreview={() => {}}
+      onCopyResume={() => {}}
+      onRevealCwd={() => {}}
+    /></TooltipProvider>));
+    assert.ok(document.body.textContent?.includes("桌面端"));
+    assert.ok(document.body.textContent?.includes("14 步"));
+
+    await act(async () => root.render(<TooltipProvider><SessionCard
+      s={{
+        ...session,
+        provider: "antigravity",
+        source: "parent:root-1",
+        agent_nickname: "researcher",
+        logs_count: 6,
+      }}
+      selected={false}
+      selectable={false}
+      onToggleSelect={() => {}}
+      onPreview={() => {}}
+      onCopyResume={() => {}}
+      onRevealCwd={() => {}}
+    /></TooltipProvider>));
+    assert.ok(document.body.textContent?.includes("子会话 · researcher"));
+  } finally { await act(async () => root.unmount()); }
+});

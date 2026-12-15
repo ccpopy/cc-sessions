@@ -38,7 +38,6 @@ export function PreviewEditHistoryDialog({
   onReconcile,
   onDismissConflict,
 }: Props) {
-  const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
   const [dismissTarget, setDismissTarget] = useState<string | null>(null);
   return (
     <>
@@ -108,7 +107,12 @@ export function PreviewEditHistoryDialog({
               </div>
             )}
             <div>
-              <div className="mb-1.5 text-xs font-medium">原始快照</div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium">原始快照</span>
+                <span className="text-[11px] text-muted-foreground">
+                  还原会自动备份当前版本，可随时撤销
+                </span>
+              </div>
               {history.snapshots.length === 0 ? (
                 <div className="text-xs text-muted-foreground">
                   暂无快照
@@ -126,7 +130,7 @@ export function PreviewEditHistoryDialog({
                         variant="ghost"
                         className="h-6 shrink-0 px-2 text-xs"
                         disabled={mutating || !!blockedReason || !history.restore_available}
-                        onClick={() => setRestoreTarget(snapshot.name)}
+                        onClick={() => onRestore(snapshot.name)}
                       >
                         还原
                       </Button>
@@ -139,19 +143,6 @@ export function PreviewEditHistoryDialog({
         )}
       </DialogContent>
     </Dialog>
-    <AlertDialog open={open && restoreTarget !== null} onOpenChange={(next) => !next && !mutating && setRestoreTarget(null)}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>确认还原快照</AlertDialogTitle>
-          <AlertDialogDescription>将用所选快照覆盖当前会话，当前内容会自动备份。</AlertDialogDescription>
-        </AlertDialogHeader>
-        <div className="break-all font-mono text-xs">{restoreTarget}</div>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={mutating}>取消</AlertDialogCancel>
-          <AlertDialogAction disabled={mutating} onClick={() => { if (restoreTarget) onRestore(restoreTarget); setRestoreTarget(null); }}>还原快照</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
     <AlertDialog open={open && dismissTarget !== null} onOpenChange={(next) => !next && !mutating && setDismissTarget(null)}>
       <AlertDialogContent>
         <AlertDialogHeader>

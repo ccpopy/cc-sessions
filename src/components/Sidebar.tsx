@@ -3,18 +3,11 @@ import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Archive,
   BarChart3,
-  Bot,
-  Braces,
-  Check,
-  ChevronDown,
   Github,
   MessageSquare,
-  MousePointer2,
   NotebookText,
-  Orbit,
   Package,
   Settings,
-  Sparkles,
   Terminal,
   Wrench,
 } from "lucide-react";
@@ -24,11 +17,12 @@ import { SettingsSheet } from "@/components/SettingsSheet";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import {
   Sidebar as SidebarPrimitive,
   SidebarContent,
@@ -38,6 +32,7 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  useOptionalSidebar,
 } from "@/components/ui/sidebar";
 import { api, type SessionProvider } from "@/lib/api";
 import {
@@ -47,6 +42,9 @@ import {
   accentBar,
   accentDot,
   accentMark,
+  PROVIDER_ORDER,
+  providerIcon,
+  providerLabel,
   type AccentKey,
 } from "@/lib/providerTheme";
 import { cn } from "@/lib/utils";
@@ -65,70 +63,64 @@ type ProviderDefinition = {
   items: NavItem[];
 };
 
-const providers: ProviderDefinition[] = [
-  {
-    id: "codex",
-    label: "Codex",
-    icon: Bot,
-    items: [
-      { to: "/codex/sessions", icon: MessageSquare, label: "会话" },
-      { to: "/codex/repair", icon: Wrench, label: "修复" },
-      { to: "/codex/backups", icon: Archive, label: "备份" },
-      { to: "/codex/transfer", icon: Package, label: "导出 / 导入" },
-    ],
-  },
-  {
-    id: "claude",
-    label: "Claude",
-    icon: Sparkles,
-    items: [
-      { to: "/claude/sessions", icon: MessageSquare, label: "会话" },
-      { to: "/claude/memory", icon: NotebookText, label: "Memory" },
-      { to: "/claude/repair", icon: Wrench, label: "修复" },
-      { to: "/claude/backups", icon: Archive, label: "备份" },
-      { to: "/claude/transfer", icon: Package, label: "导出 / 导入" },
-    ],
-  },
-  {
-    id: "opencode",
-    label: "OpenCode",
-    icon: Braces,
-    items: [
-      { to: "/opencode/sessions", icon: MessageSquare, label: "会话" },
-      { to: "/opencode/backups", icon: Archive, label: "备份" },
-      { to: "/opencode/transfer", icon: Package, label: "导出 / 导入" },
-    ],
-  },
-  {
-    id: "cursor",
-    label: "Cursor",
-    icon: MousePointer2,
-    items: [
-      { to: "/cursor/sessions", icon: MessageSquare, label: "会话" },
-      { to: "/cursor/repair", icon: Wrench, label: "清理" },
-      { to: "/cursor/backups", icon: Archive, label: "备份" },
-      { to: "/cursor/transfer", icon: Package, label: "导出 / 导入" },
-    ],
-  },
-  {
-    id: "antigravity",
-    label: "Antigravity",
-    icon: Orbit,
-    items: [
-      { to: "/antigravity/sessions", icon: MessageSquare, label: "会话" },
-    ],
-  },
-];
+const providerItemsMap: Record<SessionProvider, NavItem[]> = {
+  codex: [
+    { to: "/codex/sessions", icon: MessageSquare, label: "会话" },
+    { to: "/codex/repair", icon: Wrench, label: "修复" },
+    { to: "/codex/backups", icon: Archive, label: "备份" },
+    { to: "/codex/transfer", icon: Package, label: "导出 / 导入" },
+  ],
+  claude: [
+    { to: "/claude/sessions", icon: MessageSquare, label: "会话" },
+    { to: "/claude/memory", icon: NotebookText, label: "Memory" },
+    { to: "/claude/repair", icon: Wrench, label: "修复" },
+    { to: "/claude/backups", icon: Archive, label: "备份" },
+    { to: "/claude/transfer", icon: Package, label: "导出 / 导入" },
+  ],
+  opencode: [
+    { to: "/opencode/sessions", icon: MessageSquare, label: "会话" },
+    { to: "/opencode/backups", icon: Archive, label: "备份" },
+    { to: "/opencode/transfer", icon: Package, label: "导出 / 导入" },
+  ],
+  cursor: [
+    { to: "/cursor/sessions", icon: MessageSquare, label: "会话" },
+    { to: "/cursor/repair", icon: Wrench, label: "清理" },
+    { to: "/cursor/backups", icon: Archive, label: "备份" },
+    { to: "/cursor/transfer", icon: Package, label: "导出 / 导入" },
+  ],
+  antigravity: [
+    { to: "/antigravity/sessions", icon: MessageSquare, label: "会话" },
+  ],
+};
+
+const providers: ProviderDefinition[] = PROVIDER_ORDER.map((id) => ({
+  id,
+  label: providerLabel(id),
+  icon: providerIcon(id),
+  items: providerItemsMap[id],
+}));
 
 const globalItems: NavItem[] = [{ to: "/stats", icon: BarChart3, label: "统计" }];
 
+type SidebarProps = {
+  settingsOpen?: boolean;
+  onSettingsOpenChange?: (open: boolean) => void;
+};
 
-export function Sidebar() {
+export function Sidebar({ settingsOpen, onSettingsOpenChange }: SidebarProps) {
   const settings = useSettings((state) => state.settings);
   const location = useLocation();
   const navigate = useNavigate();
+  const sidebar = useOptionalSidebar();
   const pathProvider = providerFromPath(location.pathname);
   const [lastProvider, setLastProvider] = useState<SessionProvider>(pathProvider ?? "codex");
+  const [internalSettingsOpen, setInternalSettingsOpen] = useState(false);
+  const isSettingsOpen = settingsOpen ?? internalSettingsOpen;
+  const setSettingsOpen = (next: boolean) => {
+    if (settingsOpen === undefined) setInternalSettingsOpen(next);
+    onSettingsOpenChange?.(next);
+  };
+
   const activeProvider = pathProvider ?? lastProvider;
   const provider = providers.find((item) => item.id === activeProvider) ?? providers[0];
   const providerPath = providerDirectory(settings, provider.id);
@@ -137,20 +129,22 @@ export function Sidebar() {
     if (pathProvider) setLastProvider(pathProvider);
   }, [pathProvider]);
 
+  const setOpenMobile = sidebar?.setOpenMobile;
+  useEffect(() => {
+    setOpenMobile?.(false);
+  }, [location.pathname, setOpenMobile]);
+
   const switchProvider = (nextProvider: ProviderDefinition) => {
     const currentFeature = location.pathname.split("/").filter(Boolean)[1] ?? "sessions";
     const matchingFeature = nextProvider.items.find(
       (item) => item.to.split("/").filter(Boolean)[1] === currentFeature,
     );
     navigate(matchingFeature?.to ?? nextProvider.items[0].to);
+    sidebar?.setOpenMobile(false);
   };
 
-  return (
-    <SidebarPrimitive
-      collapsible="none"
-      className="hidden w-56 shrink-0 border-r border-border/60 md:flex"
-      style={{ "--sidebar-width": "14rem" } as React.CSSProperties}
-    >
+  const renderSidebarInner = (isMobileDrawer: boolean) => (
+    <>
       <SidebarHeader className="relative flex h-14 flex-row items-center gap-2.5 border-b border-border/60 px-3.5 py-0 after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-gradient-to-r after:from-transparent after:via-border/40 after:to-transparent">
         <div className="relative flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br from-foreground to-foreground/80 text-background shadow-[0_1px_2px_-1px_hsl(var(--foreground)/0.4),inset_0_1px_0_0_hsl(var(--background)/0.18)]">
           <span aria-hidden="true" className="absolute inset-0 bg-[radial-gradient(circle_at_30%_20%,hsl(var(--background)/0.18),transparent_55%)]" />
@@ -165,55 +159,68 @@ export function Sidebar() {
       </SidebarHeader>
 
       <SidebarContent className="gap-0 py-1">
-        <div className="px-2.5 pb-1 pt-2.5">
-          <div className="mb-1.5 px-1.5 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">
-            当前 Agent
+        <SidebarGroup className="px-2 pb-1 pt-2.5">
+          <div className="mb-1.5 flex items-center gap-2 px-2">
+            <span aria-hidden="true" className={cn("h-1 w-1 shrink-0 rounded-full", accentDot[provider.id])} />
+            <div className="text-[10px] font-semibold uppercase leading-none tracking-[0.14em] text-muted-foreground/75">
+              Agent
+            </div>
+            <div aria-hidden="true" className="ml-1 h-px flex-1 bg-gradient-to-r from-border/60 via-border/30 to-transparent" />
           </div>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="outline"
-                className="group/provider h-10 w-full justify-start gap-2.5 rounded-lg border-border/60 bg-card px-2 text-left shadow-[0_1px_2px_hsl(var(--foreground)/0.05)] transition-colors hover:border-border hover:bg-muted/40 data-[state=open]:border-border data-[state=open]:bg-muted/40"
-              >
-                <ProviderMark provider={provider} />
-                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground">
-                  {provider.label}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-200 group-data-[state=open]/provider:rotate-180" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="start"
-              sideOffset={6}
-              className="w-[var(--radix-dropdown-menu-trigger-width)] min-w-0 rounded-lg p-1"
-            >
-              {providers.map((item) => {
-                const isActive = item.id === provider.id;
-                return (
-                  <DropdownMenuItem
-                    key={item.id}
-                    onSelect={() => switchProvider(item)}
-                    className={cn("gap-2.5 rounded-md p-1.5", isActive && accentActiveTint[item.id])}
-                  >
-                    <ProviderMark provider={item} />
+          <div role="tablist" aria-label="切换 Agent" className="space-y-0.5">
+            {providers.map((item) => {
+              const isActive = item.id === provider.id;
+              const configured = item.id === "antigravity" || Boolean(providerDirectory(settings, item.id));
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => switchProvider(item)}
+                  className={cn(
+                    "group/agent relative flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    isActive
+                      ? cn(accentActiveTint[item.id], "font-semibold text-foreground")
+                      : "font-medium text-foreground/80 hover:bg-muted/50 hover:text-foreground",
+                    !configured && !isActive && "opacity-60",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "absolute -left-[9px] top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full transition-all duration-200",
+                      isActive ? cn(accentActiveBar[item.id], "scale-y-100 opacity-100") : cn(accentBar[item.id], "scale-y-50 opacity-0"),
+                    )}
+                  />
+                  <ProviderMark provider={item} compact />
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  {isActive && (
                     <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate text-[13px]",
-                        isActive ? "font-semibold text-foreground" : "font-medium",
-                      )}
-                    >
-                      {item.label}
-                    </span>
-                    {isActive && <Check className={cn("h-3.5 w-3.5 shrink-0", accentActiveIcon[item.id])} />}
-                  </DropdownMenuItem>
-                );
-              })}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+                      aria-hidden="true"
+                      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", accentDot[item.id])}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </SidebarGroup>
 
-        <NavGroup label="工具" accent={provider.id} items={provider.items} pathname={location.pathname} />
-        <NavGroup label="全局" accent="global" items={globalItems} pathname={location.pathname} />
+        <NavGroup
+          label="工具"
+          accent={provider.id}
+          items={provider.items}
+          pathname={location.pathname}
+          onNavigate={() => sidebar?.setOpenMobile(false)}
+        />
+        <NavGroup
+          label="全局"
+          accent="global"
+          items={globalItems}
+          pathname={location.pathname}
+          onNavigate={() => sidebar?.setOpenMobile(false)}
+        />
       </SidebarContent>
 
       <SidebarFooter className="gap-1.5 border-t border-border/60 p-2.5">
@@ -230,21 +237,55 @@ export function Sidebar() {
           >
             <Github className="h-4 w-4" />
           </Button>
-          <SettingsSheet
-            trigger={
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="设置"
-                className="h-9 w-9 shrink-0 rounded-lg border border-border/70 bg-muted/40 text-muted-foreground shadow-[inset_0_1px_0_0_hsl(var(--background)/0.6)] hover:border-border hover:bg-muted/60 hover:text-foreground dark:bg-muted/30 dark:shadow-[inset_0_1px_0_0_hsl(var(--background)/0.2)]"
-              >
-                <Settings className="h-4 w-4" />
-              </Button>
-            }
-          />
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="设置"
+            title="设置 (Ctrl + ,)"
+            onClick={() => {
+              if (isMobileDrawer) sidebar?.setOpenMobile(false);
+              setSettingsOpen(true);
+            }}
+            className="h-9 w-9 shrink-0 rounded-lg border border-border/70 bg-muted/40 text-muted-foreground shadow-[inset_0_1px_0_0_hsl(var(--background)/0.6)] hover:border-border hover:bg-muted/60 hover:text-foreground dark:bg-muted/30 dark:shadow-[inset_0_1px_0_0_hsl(var(--background)/0.2)]"
+          >
+            <Settings className="h-4 w-4" />
+          </Button>
         </div>
       </SidebarFooter>
-    </SidebarPrimitive>
+    </>
+  );
+
+  return (
+    <>
+      <SidebarPrimitive
+        collapsible="none"
+        className="hidden w-56 shrink-0 border-r border-border/60 md:flex"
+        style={{ "--sidebar-width": "14rem" } as React.CSSProperties}
+      >
+        {renderSidebarInner(false)}
+      </SidebarPrimitive>
+
+      {sidebar && (
+        <Sheet open={sidebar.openMobile} onOpenChange={sidebar.setOpenMobile}>
+          <SheetContent
+            side="left"
+            className="flex w-60 max-w-[82vw] flex-col gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden [&>button]:hidden"
+          >
+            <SheetHeader className="sr-only">
+              <SheetTitle>导航菜单</SheetTitle>
+              <SheetDescription>切换 Agent、功能页面与系统设置</SheetDescription>
+            </SheetHeader>
+            {renderSidebarInner(true)}
+          </SheetContent>
+        </Sheet>
+      )}
+
+      <SettingsSheet
+        open={isSettingsOpen}
+        onOpenChange={setSettingsOpen}
+        trigger={null}
+      />
+    </>
   );
 }
 
@@ -256,16 +297,17 @@ async function openRepositoryPage() {
   }
 }
 
-function ProviderMark({ provider }: { provider: ProviderDefinition }) {
+function ProviderMark({ provider, compact = false }: { provider: ProviderDefinition; compact?: boolean }) {
   const Icon = provider.icon;
   return (
     <span
       className={cn(
-        "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
+        "flex shrink-0 items-center justify-center rounded-md",
+        compact ? "h-6 w-6" : "h-7 w-7",
         accentMark[provider.id],
       )}
     >
-      <Icon className="h-4 w-4" />
+      <Icon className={compact ? "h-3.5 w-3.5" : "h-4 w-4"} />
     </span>
   );
 }
@@ -275,11 +317,13 @@ function NavGroup({
   items,
   pathname,
   accent,
+  onNavigate,
 }: {
   label: string;
   items: NavItem[];
   pathname: string;
   accent: AccentKey;
+  onNavigate?: () => void;
 }) {
   return (
     <SidebarGroup className="px-2 pb-1 pt-2.5">
@@ -302,7 +346,7 @@ function NavGroup({
                   "data-[active=true]:bg-transparent data-[active=true]:hover:bg-transparent",
                 )}
               >
-                <NavLink to={item.to} end={false}>
+                <NavLink to={item.to} end={false} onClick={onNavigate}>
                   <span aria-hidden="true" className={cn("absolute inset-0 rounded-md transition-opacity duration-200", accentActiveTint[accent], isActive ? "opacity-100" : "opacity-0")} />
                   <span
                     aria-hidden="true"
@@ -358,6 +402,8 @@ function providerDirectory(
   if (provider === "claude") return settings.claude_dir;
   if (provider === "opencode") return settings.opencode_dir;
   if (provider === "cursor") return settings.cursor_dir;
-  if (provider === "antigravity") return settings.antigravity_dir;
+  if (provider === "antigravity") {
+    return settings.antigravity_dir || settings.antigravity_app_dir || "~/.gemini/antigravity";
+  }
   return settings.codex_dir;
 }

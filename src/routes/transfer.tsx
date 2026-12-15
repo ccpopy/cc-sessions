@@ -211,7 +211,7 @@ function ExportPanel({
         scope === "main"
           ? "会话"
           : scope === "subagent"
-            ? provider === "opencode"
+            ? provider === "opencode" || provider === "antigravity"
               ? "子会话"
               : "子代理"
             : scope === "archived"
@@ -452,7 +452,7 @@ function ExportPanel({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">export group</Label>
+                <Label className="text-xs">导出分组</Label>
                 <Input
                   value={exportGroup}
                   onChange={(e) => setExportGroup(e.target.value)}
@@ -652,10 +652,10 @@ function ExportPanel({
                       onCheckedChange={toggleAll}
                       aria-label="全选当前列表"
                     />
-                    <span>id</span>
+                    <span>会话 ID</span>
                     <span>标题</span>
-                    <span>model</span>
-                    <span className="text-right">tokens</span>
+                    <span>模型</span>
+                    <span className="text-right">Token</span>
                   </div>
                   <ScrollArea className="h-96">
                     <ul className="divide-y text-xs">
@@ -1008,7 +1008,7 @@ function ImportPanel({
         bundle_dirs: selectedDirsAtRun,
       });
       if (r.some((item) => item.ok && item.desktop_restart_required)) {
-        toast.info("重启 Codex App 后刷新列表；Desktop 项目归属未同步");
+        toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
       }
       const ok = r.filter((x) => x.ok).length;
       const skipped = r.filter((x) => x.skipped_reason).length;
@@ -1224,10 +1224,10 @@ function ImportPanel({
               <Button
                 size="sm"
                 onClick={() => {
-                  if (mode === "skip") {
-                    void runImport();
-                  } else {
+                  if (mode === "overwrite") {
                     setConfirmImport(true);
+                  } else {
+                    void runImport();
                   }
                 }}
                 disabled={
@@ -1277,10 +1277,10 @@ function ImportPanel({
                   onCheckedChange={toggleAllBundles}
                   aria-label="全选待导入列表"
                 />
-                <span>id</span>
+                <span>会话 ID</span>
                 <span>标题</span>
-                <span>源设备(machine)</span>
-                <span>服务商(provider)</span>
+                <span>来源设备</span>
+                <span>模型服务商</span>
                 <span>导出时间</span>
                 <span>校验</span>
               </div>
@@ -1381,8 +1381,8 @@ function ImportPanel({
       <DangerDialog
         open={confirmImport}
         onOpenChange={setConfirmImport}
-        title={mode === "overwrite" ? "确认强制覆盖本地会话" : "确认按更新时间替换本地会话"}
-        confirmText={mode === "overwrite" ? "强制覆盖并导入" : "比较后导入"}
+        title="确认强制覆盖本地会话"
+        confirmText="强制覆盖并导入"
         onConfirm={runImport}
       >
         <p>
@@ -1390,11 +1390,7 @@ function ImportPanel({
           {selectedCount !== items.length ? `（已选 ${selectedCount}/${items.length}）` : ""}，目标目录：
           <code>{provider === "codex" ? codexDir : provider === "claude" ? claudeDir : provider === "cursor" ? cursorDir : opencodeDir}</code>。
         </p>
-        <p>
-          {mode === "overwrite"
-            ? "同 ID 的本地会话会被导入数据直接替换。"
-            : "只有 bundle 的会话更新时间明确晚于本地时才会替换；无法可靠比较时保留本地。"}
-        </p>
+        <p>同 ID 的本地会话会被导入数据直接替换。</p>
         <p className="text-destructive">覆盖前不会自动创建备份，请确认重要会话已有可用备份。</p>
       </DangerDialog>
     </div>

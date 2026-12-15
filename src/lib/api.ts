@@ -59,6 +59,7 @@ export type Settings = {
   opencode_dir: string;
   cursor_dir: string;
   antigravity_dir: string;
+  antigravity_app_dir: string;
   backup_dir: string;
   open_command: string;
   refresh_interval_ms: number;
@@ -1128,6 +1129,7 @@ export const api = {
     opencodeDir?: string,
     cursorDir?: string,
     antigravityDir?: string,
+    antigravityAppDir?: string,
   ) =>
     invokeCommand<SessionSummary[]>("list_sessions", {
       provider,
@@ -1136,6 +1138,7 @@ export const api = {
       opencodeDir,
       cursorDir,
       antigravityDir,
+      ...(antigravityAppDir !== undefined ? { antigravityAppDir } : {}),
     }),
   groupByProject: (
     provider: SessionProvider,
@@ -1144,6 +1147,7 @@ export const api = {
     opencodeDir?: string,
     cursorDir?: string,
     antigravityDir?: string,
+    antigravityAppDir?: string,
   ) =>
     invokeCommand<ProjectGroup[]>("group_sessions_by_project", {
       provider,
@@ -1152,6 +1156,7 @@ export const api = {
       opencodeDir,
       cursorDir,
       antigravityDir,
+      ...(antigravityAppDir !== undefined ? { antigravityAppDir } : {}),
     }),
   searchSessions: (
     provider: SessionProvider,
@@ -1161,6 +1166,7 @@ export const api = {
     cursorDir: string | undefined,
     query: string,
     antigravityDir?: string,
+    antigravityAppDir?: string,
   ) =>
     invokeCommand<SessionSummary[]>("search_sessions", {
       provider,
@@ -1169,6 +1175,7 @@ export const api = {
       opencodeDir,
       cursorDir,
       antigravityDir,
+      ...(antigravityAppDir !== undefined ? { antigravityAppDir } : {}),
       query,
     }),
   startContentSearch: (p: {
@@ -1179,6 +1186,7 @@ export const api = {
     opencodeDir: string;
     cursorDir: string;
     antigravityDir?: string;
+    antigravityAppDir?: string;
     query: string;
     rolloutPaths: readonly string[];
   }) => invokeCommand<{ job_id: number }>("start_content_search", p),
@@ -1453,6 +1461,7 @@ export const api = {
     opencode_dir?: string;
     cursor_dir?: string;
     antigravity_dir?: string;
+    antigravity_app_dir?: string;
     from_ts: number | null;
     to_ts: number | null;
     bucket: "day" | "week";
@@ -1467,6 +1476,7 @@ export const api = {
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
       antigravityDir: p.antigravity_dir,
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       fromTs: p.from_ts,
       toTs: p.to_ts,
       bucket: p.bucket,
@@ -1561,8 +1571,10 @@ export const api = {
     codex_dir: string;
     claude_dir: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     source_provider: SessionProvider;
-    /** Cursor 两个方向都能去，必须显式指定；Codex 与 Claude 各自只有一个目标。 */
+    /** Cursor / Antigravity 两个方向都能去，必须显式指定；Codex 与 Claude 各自只有一个目标。 */
     target_provider?: CoreSessionProvider;
     rollout_path: string;
     conversion_mode?: SessionConversionMode;
@@ -1571,6 +1583,8 @@ export const api = {
       codexDir: p.codex_dir,
       claudeDir: p.claude_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       sourceProvider: p.source_provider,
       targetProvider: p.target_provider ?? null,
       rolloutPath: p.rollout_path,

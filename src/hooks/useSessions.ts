@@ -11,6 +11,7 @@ export function useSessions(provider: SessionProvider, query: string) {
   const opencodeDir = settings?.opencode_dir ?? "";
   const cursorDir = settings?.cursor_dir ?? "";
   const antigravityDir = settings?.antigravity_dir ?? "";
+  const antigravityAppDir = settings?.antigravity_app_dir ?? "";
   const scope = JSON.stringify([
     settingsReady,
     provider,
@@ -20,6 +21,7 @@ export function useSessions(provider: SessionProvider, query: string) {
     opencodeDir,
     cursorDir,
     antigravityDir,
+    antigravityAppDir,
   ]);
   const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -61,8 +63,9 @@ export function useSessions(provider: SessionProvider, query: string) {
           opencodeDir,
           cursorDir,
           antigravityDir,
+          antigravityAppDir,
         });
-        if (!providerDir) {
+        if (provider !== "antigravity" && !providerDir) {
           setError(missingDirectoryMessage(provider));
           setLoading(false);
           return;
@@ -81,6 +84,7 @@ export function useSessions(provider: SessionProvider, query: string) {
                 opencodeDir,
                 cursorDir,
                 antigravityDir,
+                antigravityAppDir || undefined,
               );
               if (!isCurrent()) return;
               if (observedGeneration !== generation.current) continue;
@@ -104,7 +108,7 @@ export function useSessions(provider: SessionProvider, query: string) {
     });
     inFlight.current = { scope, requestId, promise };
     return promise;
-  }, [antigravityDir, claudeDir, codexDir, codexSqliteDir, cursorDir, opencodeDir, provider, scope, settingsReady]);
+  }, [antigravityAppDir, antigravityDir, claudeDir, codexDir, codexSqliteDir, cursorDir, opencodeDir, provider, scope, settingsReady]);
 
   useEffect(() => {
     requestSeq.current += 1;
@@ -187,8 +191,9 @@ export function useProjectGroups(provider: SessionProvider) {
       opencodeDir: settings.opencode_dir,
       cursorDir: settings.cursor_dir,
       antigravityDir: settings.antigravity_dir,
+      antigravityAppDir: settings.antigravity_app_dir ?? "",
     });
-    if (!providerDir) {
+    if (provider !== "antigravity" && !providerDir) {
       setGroups([]);
       setLoading(false);
       return;
@@ -203,6 +208,7 @@ export function useProjectGroups(provider: SessionProvider) {
         settings.opencode_dir,
         settings.cursor_dir,
         settings.antigravity_dir,
+        settings.antigravity_app_dir || undefined,
       );
       if (request === requestSeq.current) setGroups(next);
     } catch (error) {
@@ -219,6 +225,7 @@ export function useProjectGroups(provider: SessionProvider) {
     settings?.opencode_dir,
     settings?.cursor_dir,
     settings?.antigravity_dir,
+    settings?.antigravity_app_dir,
     provider,
   ]);
 
@@ -238,6 +245,7 @@ function providerDirectory(
     opencodeDir: string;
     cursorDir: string;
     antigravityDir: string;
+    antigravityAppDir: string;
   },
 ): string {
   switch (provider) {
@@ -248,7 +256,7 @@ function providerDirectory(
     case "cursor":
       return dirs.cursorDir;
     case "antigravity":
-      return dirs.antigravityDir;
+      return dirs.antigravityDir || dirs.antigravityAppDir;
     default:
       return dirs.codexDir;
   }

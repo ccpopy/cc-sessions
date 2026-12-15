@@ -31,6 +31,7 @@ import {
 import { copyText } from "@/lib/clipboard";
 import { saveFilePath } from "@/lib/dialog";
 import { humanBytes, shortId } from "@/lib/format";
+import { sessionDisplayTitle } from "@/lib/sessionText";
 import { cn } from "@/lib/utils";
 
 type Props = {
@@ -73,10 +74,14 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
   const provider = session?.provider ?? "codex";
   const rolloutPath = session?.rollout_path ?? "";
 
+  const displayTitle = session
+    ? sessionDisplayTitle(session.title, session.first_user_message)
+    : "(无标题)";
+
   const header = useMemo(() => {
     if (!session) return null;
     return {
-      title: session.title || "(无标题)",
+      title: displayTitle,
       session_id: session.id,
       provider: session.provider,
       model: session.model,
@@ -87,7 +92,7 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
       tokens_used: session.tokens_used,
       resume_command: session.resume_command,
     };
-  }, [session]);
+  }, [displayTitle, session]);
 
   // 打开只重置状态；片段索引由用户启用选择后按页读取。
   useEffect(() => {
@@ -338,7 +343,7 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
           </DialogTitle>
           <DialogDescription className="sr-only">按完整会话或时间范围导出，也可勾选消息片段；预览仅展示部分内容。</DialogDescription>
           {session && (
-            <p className="mt-1 truncate text-xs text-muted-foreground" title={session.title || "(无标题)"}>{session.title || "(无标题)"}</p>
+            <p className="mt-1 truncate text-xs text-muted-foreground" title={displayTitle}>{displayTitle}</p>
           )}
         </DialogHeader>
 
@@ -524,7 +529,7 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
                                   m.role === "user" ? "text-primary" : "text-emerald-600 dark:text-emerald-400",
                                 )}
                               >
-                                {m.role === "user" ? "你" : "AI"}
+                                {m.role === "user" ? "你" : "助手"}
                               </span>
                               {timeLabel && (
                                 <span className="mr-1.5 tabular-nums text-muted-foreground/70">{timeLabel}</span>
@@ -557,12 +562,9 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
             <div className="flex items-center gap-2 border-b border-border/60 px-4 py-2 text-xs text-muted-foreground">
               <span>预览 · 当前范围前 20 条对话 / 64 KiB</span>
               {generating && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span className="ml-auto flex items-center gap-2">
-                {selectionMode && <span className="tabular-nums">已选 {selectedCount} 条</span>}
-                <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={onExportFile} disabled={saving || !header || Boolean(exportBlockReason)}>
-                  {selectionMode ? "导出已选消息" : rangeIsDefault ? "导出全部对话" : "导出时间范围"}
-                </Button>
-              </span>
+              {selectionMode && (
+                <span className="ml-auto tabular-nums">已选 {selectedCount} 条</span>
+              )}
             </div>
             {(report?.truncated || selectionMode) && <p className="px-4 pt-3 text-xs text-muted-foreground">预览仅展示当前范围的部分内容；保存和复制不受预览条数限制。</p>}
             {previewError && <div className="space-y-2 px-4 pt-3"><p role="alert" className="text-xs text-destructive">{previewError}</p><Button variant="outline" size="sm" onClick={() => setPreviewRetry((value) => value + 1)}>重试预览</Button></div>}
@@ -596,7 +598,7 @@ export function MarkdownExportDialog({ open, onOpenChange, session }: Props) {
               className="gap-1.5"
             >
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-              导出为文件
+              {selectionMode ? "导出已选消息" : rangeIsDefault ? "导出全部对话" : "导出时间范围"}
             </Button>
           </div>
         </div>

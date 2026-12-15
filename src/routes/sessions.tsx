@@ -22,7 +22,7 @@ import { BackupCreateDialog } from "@/components/BackupCreateDialog";
 import { ConvertSessionDialog } from "@/components/ConvertSessionDialog";
 import { DangerDialog } from "@/components/DangerDialog";
 import { RenameSessionDialog } from "@/components/RenameSessionDialog";
-import { MoveSessionCwdDialog } from "@/components/MoveSessionCwdDialog";
+import { MoveSessionCwdDialog, type ProjectDirectoryOption } from "@/components/MoveSessionCwdDialog";
 import { EmptyState } from "@/components/EmptyState";
 import { FamilyHistorySheet } from "@/components/FamilyHistorySheet";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -56,7 +56,9 @@ import {
 import { absoluteTime, humanBytes } from "@/lib/format";
 import { basename } from "@/lib/cwd";
 import { sessionIdentity } from "@/lib/sessionIdentity";
+import { sessionDisplayTitle } from "@/lib/sessionText";
 import { providerLabel } from "@/lib/providerTheme";
+import { cn } from "@/lib/utils";
 import {
   ProviderSyncRegistry,
   type ProviderSyncSnapshot,
@@ -178,6 +180,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     settings?.opencode_dir ?? "",
     settings?.cursor_dir ?? "",
     settings?.antigravity_dir ?? "",
+    settings?.antigravity_app_dir ?? "",
     query,
   ]);
   const overlayScopeRef = useRef(overlayScope);
@@ -428,6 +431,35 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     else setSelection(searchResultIds);
   }, [allSearchResultsSelected, clearSelection, searchResultIds, setSelection]);
 
+  const existingProjects = useMemo<ProjectDirectoryOption[]>(() => {
+    const byCwd = new Map<string, ProjectDirectoryOption>();
+    for (const session of allSessions) {
+      const cwd = session.cwd.trim();
+      if (!cwd) continue;
+      const existing = byCwd.get(cwd);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        byCwd.set(cwd, {
+          cwd,
+          label: session.cwd_display || basename(cwd) || cwd,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(byCwd.values()).sort(
+      (left, right) => right.count - left.count || left.label.localeCompare(right.label),
+    );
+  }, [allSessions]);
+
+  const activeVisibilityFilterLabel = showSubagentSessions
+    ? isOpenCode || isAntigravity
+      ? "子会话"
+      : "子代理"
+    : supportsArchiveView && showArchivedSessions
+      ? "已归档"
+      : null;
+
   const contentSearchRolloutPaths = useMemo(() => {
     return selectSessionsForView(allSessions, overlay, currentProvider, {
       provider,
@@ -661,7 +693,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
         toast.success(
           report.family_synced
             ? "已更新归档来源"
-            : "已更新归档来源（该会话没有 family 记录）",
+            : "已更新归档来源（该会话没有分支组记录）",
         );
         await refreshAll(true);
       } catch (e: any) {
@@ -710,26 +742,33 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
             <Button
               variant="outline"
               size="sm"
-              className="h-8 shrink-0 gap-1.5 border-border/70 bg-muted/30 px-2 text-xs font-normal text-muted-foreground shadow-none data-[state=open]:bg-accent data-[state=open]:text-accent-foreground xl:px-2.5"
+              className={cn(
+                "relative h-8 shrink-0 gap-1.5 px-2 text-xs shadow-none xl:px-2.5",
+                hasActiveVisibilityFilter
+                  ? "border-primary/45 bg-primary/10 font-medium text-primary hover:bg-primary/15 data-[state=open]:bg-primary/15"
+                  : "border-border/70 bg-muted/30 font-normal text-muted-foreground data-[state=open]:bg-accent data-[state=open]:text-accent-foreground",
+              )}
               aria-label={
-                hasActiveVisibilityFilter ? "显示更多，当前已启用筛选" : "显示更多"
+                activeVisibilityFilterLabel
+                  ? `显示更多，当前筛选：${activeVisibilityFilterLabel}`
+                  : "显示更多"
               }
-              title="显示更多"
+              title={activeVisibilityFilterLabel ? `当前筛选：${activeVisibilityFilterLabel}` : "显示更多"}
             >
               <ListFilter className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">显示更多</span>
+              {hasActiveVisibilityFilter && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-primary xl:hidden"
+                />
+              )}
+              <span className="hidden xl:inline">
+                {activeVisibilityFilterLabel ?? "显示更多"}
+              </span>
               <ChevronDown className="hidden h-3.5 w-3.5 opacity-60 xl:block" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent
-            align="start"
-            style={{
-              width: canSelectSearchResults
-                ? "max(var(--radix-dropdown-menu-trigger-width), 10rem)"
-                : "var(--radix-dropdown-menu-trigger-width)",
-              minWidth: "var(--radix-dropdown-menu-trigger-width)",
-            }}
-          >
+          <DropdownMenuContent align="end" className="min-w-44">
             {canSelectSearchResults && (
               <>
                 <DropdownMenuCheckboxItem
@@ -794,6 +833,25 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
           </DropdownMenuContent>
         </DropdownMenu>
       </TopBar>
+
+      {activeVisibilityFilterLabel && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-primary/20 bg-primary/5 px-6 py-1.5 text-xs">
+          <span className="font-medium text-primary">
+            当前视图：{activeVisibilityFilterLabel}
+          </span>
+          <span className="text-muted-foreground">主会话已隐藏</span>
+          <button
+            type="button"
+            className="ml-auto font-medium text-primary hover:underline"
+            onClick={() => {
+              setShowSubagentSessions(false);
+              setShowArchivedSessions(false);
+            }}
+          >
+            返回主会话
+          </button>
+        </div>
+      )}
 
       {prefillCwd && (
         <div className="flex shrink-0 items-center gap-2 border-b bg-muted/40 px-6 py-2 text-xs">
@@ -1005,7 +1063,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
               query
                 ? "无匹配结果"
                 : showSubagentSessions
-                  ? isOpenCode
+                  ? isOpenCode || isAntigravity
                     ? "尚无子会话"
                     : "尚无子代理会话"
                   : "尚无会话"
@@ -1054,7 +1112,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
             onOpenFamily={isCodex ? onOpenFamily : undefined}
             onOpenForkSource={isCodex ? onOpenForkSource : undefined}
             onExportMarkdown={setExportTarget}
-            onConvert={isOpenCode || isAntigravity ? undefined : setConvertTarget}
+            onConvert={isOpenCode ? undefined : setConvertTarget}
             onRename={isAntigravity ? undefined : setRenameTarget}
             onMoveCwd={isCursor || isAntigravity ? undefined : setMoveTarget}
             onSetArchiveOrigin={isCodex ? onSetArchiveOrigin : undefined}
@@ -1071,6 +1129,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
         opencodeDir={settings.opencode_dir}
         cursorDir={settings.cursor_dir}
         antigravityDir={settings.antigravity_dir}
+        antigravityAppDir={settings.antigravity_app_dir}
         showSubagentSessions={showSubagentSessions}
         showArchivedSessions={showArchivedSessions}
         rolloutPaths={contentSearchRolloutPaths}
@@ -1147,6 +1206,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
         open={!!moveTarget}
         onOpenChange={(v) => !v && setMoveTarget(null)}
         session={moveTarget}
+        existingProjects={existingProjects}
         onSubmit={async (targetCwd, preserveClaudePathCase) => {
           if (!settings || !moveTarget) return;
           try {
@@ -1174,9 +1234,9 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
               toast.info("迁移源副本已保留", { description: `请确认原生会话已停止写入。恢复清单：${r.recovery_manifest}` });
             }
             if (r.desktop_restart_required) {
-              toast.info("工作目录已更新，重启 Codex App 后刷新列表；Desktop 项目归属未同步");
+              toast.info("工作目录已更新，重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
             } else if (provider === "codex" && !r.desktop_project_synced) {
-              toast.warning("Core 已移动，但 Codex App 全局状态未初始化，项目归属未同步");
+              toast.warning("工作目录已更新，但 Codex App 全局状态未初始化，侧栏项目分组未同步");
             }
             if (r.requires_project_open) {
               toast.info("首次在目标目录启动 OpenCode 时，会由 OpenCode 自动登记真实项目 ID");
@@ -1257,7 +1317,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
           await refreshAll(true);
           if (okCount > 0) toast.success(`已删除 ${okCount}/${r.length}`);
           if (desktopRestartRequired) {
-            toast.warning("删除已完成，但 Desktop 列表尚未刷新", {
+            toast.warning("删除已完成，但 Codex App 列表尚未刷新", {
               description: DESKTOP_DELETE_RESTART_NOTICE,
             });
           }
@@ -1269,7 +1329,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
           if (missingCleaned.length) {
             toast.info(
               provider === "codex"
-                ? `${missingCleaned.length} 条 rollout 文件原本不存在，数据库和索引残留已清理`
+                ? `${missingCleaned.length} 条会话文件原本不存在，数据库和索引残留已清理`
                 : `${missingCleaned.length} 个会话文件原本不存在，会话级历史与附属残留已清理`,
             );
           }
@@ -1369,14 +1429,17 @@ function DeleteSummary({
       )}
       {targets.length > 0 && (
         <ul className="max-h-36 min-w-0 max-w-full space-y-0.5 overflow-y-auto overflow-x-hidden rounded-md border bg-muted/30 p-2 text-xs">
-          {targets.slice(0, 5).map((t) => (
-            <li key={sessionIdentity(t)} className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] items-center gap-2">
-              <code className="shrink-0 font-mono text-[10px]">{t.id.slice(0, 8)}</code>
-              <span className="min-w-0 truncate" title={t.title || "(无标题)"}>
-                {t.title || "(无标题)"}
-              </span>
-            </li>
-          ))}
+          {targets.slice(0, 5).map((t) => {
+            const label = sessionDisplayTitle(t.title, t.first_user_message);
+            return (
+              <li key={sessionIdentity(t)} className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] items-center gap-2">
+                <code className="shrink-0 font-mono text-[10px]">{t.id.slice(0, 8)}</code>
+                <span className="min-w-0 truncate" title={label}>
+                  {label}
+                </span>
+              </li>
+            );
+          })}
           {targets.length > 5 && (
             <li className="text-muted-foreground">…还有 {targets.length - 5} 条</li>
           )}

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Copy, Eye, RotateCcw, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Copy, Eye, Loader2, RotateCcw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 
 import { TopBar } from "@/components/TopBar";
@@ -9,7 +9,14 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { DangerDialog } from "@/components/DangerDialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { PreviewDialog } from "@/components/PreviewDialog";
 import { EmptyState } from "@/components/EmptyState";
 import {
@@ -26,7 +33,9 @@ import {
 } from "@/lib/api";
 import { useSettings } from "@/stores/settings";
 import { humanBytes, humanTokens, relativeTime } from "@/lib/format";
+import { accentBadgeFor } from "@/lib/providerTheme";
 import { basename } from "@/lib/cwd";
+import { cn } from "@/lib/utils";
 
 type RequestScope = {
   backupDir: string;
@@ -61,6 +70,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
   const [selectedRestoreKeys, setSelectedRestoreKeys] = useState<Set<string>>(new Set());
   const [restoreSelectionOpen, setRestoreSelectionOpen] = useState(false);
   const [overwrite, setOverwrite] = useState<"skip" | "overwrite">("skip");
+  const [restoring, setRestoring] = useState(false);
 
   const backupPath = useMemo(() => {
     const fromState = (loc.state as any)?.path as string | undefined;
@@ -173,7 +183,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
   if (!backupPath) {
     return (
       <>
-        <TopBar title="备份详情" stats={name} />
+        <TopBar title="备份详情" stats={name} showListTools={false} />
         <EmptyState title="缺少备份路径" description="请从备份列表进入" />
       </>
     );
@@ -181,7 +191,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
 
   return (
     <>
-      <TopBar title="备份详情" stats={name} />
+      <TopBar title="备份详情" stats={name} showListTools={false} />
       <ScrollArea className="flex-1" viewportClassName="[&>div]:!block">
       <div className="space-y-4 p-6">
         <div className="flex items-center gap-2">
@@ -248,6 +258,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
             </div>
             {items.map((s) => {
               const itemProvider = manifestSessionProvider(s, detail?.manifest.provider, provider);
+              const providerBadge = accentBadgeFor(itemProvider);
               const sess = toSessionSummary(s, backupPath, itemProvider);
               const identity = manifestSessionIdentity(s);
               const v = verifyResult?.[identity];
@@ -270,8 +281,8 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                             {s.model}
                           </Badge>
                         )}
-                        <Badge variant="outline" className="h-5 px-1.5 font-normal text-muted-foreground">
-                          {itemProvider}
+                        <Badge variant="outline" className={cn("h-5 px-1.5 font-normal", providerBadge.className)}>
+                          {providerBadge.label}
                         </Badge>
                         <Badge variant="outline" className="h-5 px-1.5 font-normal">
                           {basename(s.cwd)}
@@ -334,7 +345,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                         }}
                       >
                         <Copy className="h-3.5 w-3.5" />
-                        resume
+                        复制续聊
                       </Button>
                       <Button
                         variant="outline"
@@ -365,133 +376,221 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
         customRolloutPath={preview?.rollout}
       />
 
-      <DangerDialog
+      <Dialog
         open={!!restoreTarget}
         onOpenChange={(v) => {
+          if (restoring) return;
           if (!v) {
             setRestoreTarget(null);
             setOverwrite("skip");
           }
         }}
-        title="还原会话"
-        confirmText="还原"
-        onConfirm={async () => {
-          if (!restoreTarget || !settings || !backupPath) return;
-          const itemProvider = manifestSessionProvider(restoreTarget, detail?.manifest.provider, provider);
-          const r = await api.restoreSession({
-            provider: itemProvider,
-            backup_dir: settings.backup_dir,
-            backup_path: backupPath,
-            codex_dir: settings.codex_dir,
-            claude_dir: settings.claude_dir,
-            opencode_dir: settings.opencode_dir,
-            cursor_dir: settings.cursor_dir,
-            id: restoreTarget.id,
-            backup_rollout_relpath: restoreTarget.rollout_relpath,
-            overwrite: overwrite === "overwrite",
-          });
-          if (r.conflict) {
-            throw new Error("目标会话或 rollout 文件已存在。若确认要替换本地数据，请选择「覆盖」后重试。");
-          } else if (r.ok) {
-            toast.success("已还原");
-            if (r.desktop_restart_required) toast.info("重启 Codex App 后刷新列表；Desktop 项目归属未同步");
-          } else {
-            throw new Error(r.error ?? "还原未完整完成");
-          }
-        }}
       >
-        <div className="space-y-2">
-          <div className="min-w-0">
-            会话 <code className="font-mono">{restoreTarget?.id.slice(0, 8)}</code>
-            —— <span className="break-all">{restoreTarget?.title}</span>
-          </div>
-          <div>若目标已存在，如何处理：</div>
-          <RadioGroup value={overwrite} onValueChange={(v) => setOverwrite(v as any)} className="gap-1">
-            <div className="flex items-center gap-2">
-              <RadioGroupItem id="skip" value="skip" />
-              <Label htmlFor="skip" className="cursor-pointer">
-                跳过（保留当前数据）
-              </Label>
-            </div>
-            <div className="flex items-center gap-2">
-              <RadioGroupItem id="overwrite" value="overwrite" />
-              <Label htmlFor="overwrite" className="cursor-pointer">
-                覆盖（不可撤销）
-              </Label>
-            </div>
-          </RadioGroup>
-        </div>
-      </DangerDialog>
+        <DialogContent
+          onKeyDown={(e) => {
+            if (overwrite === "overwrite" && e.key === "Enter") e.preventDefault();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="flex min-w-0 items-center gap-2 pr-6">
+              {overwrite === "overwrite" ? (
+                <AlertTriangle className="h-5 w-5 shrink-0 text-destructive" />
+              ) : (
+                <RotateCcw className="h-5 w-5 shrink-0 text-muted-foreground" />
+              )}
+              <span className="min-w-0 wrap-anywhere">还原会话</span>
+            </DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-2 text-sm text-muted-foreground">
+                <div className="min-w-0">
+                  会话 <code className="font-mono">{restoreTarget?.id.slice(0, 8)}</code>
+                  —— <span className="break-all">{restoreTarget?.title || "(无标题)"}</span>
+                </div>
+                <div>若目标已存在，如何处理：</div>
+                <RadioGroup value={overwrite} onValueChange={(v) => setOverwrite(v as "skip" | "overwrite")} className="gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <RadioGroupItem id="skip" value="skip" disabled={restoring} />
+                    <Label htmlFor="skip" className="cursor-pointer font-normal text-foreground">
+                      跳过（保留当前数据）
+                    </Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <RadioGroupItem id="overwrite" value="overwrite" disabled={restoring} />
+                    <Label htmlFor="overwrite" className="cursor-pointer font-normal text-foreground">
+                      覆盖（不可撤销）
+                    </Label>
+                  </div>
+                </RadioGroup>
+                {overwrite === "overwrite" && (
+                  <p className="text-xs text-destructive">覆盖将替换本地同 ID 会话，不可撤销且不会自动备份。</p>
+                )}
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" disabled={restoring} onClick={() => setRestoreTarget(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={restoring}
+              variant={overwrite === "overwrite" ? "destructive" : "default"}
+              onClick={async () => {
+                if (!restoreTarget || !settings || !backupPath || restoring) return;
+                setRestoring(true);
+                try {
+                  const itemProvider = manifestSessionProvider(restoreTarget, detail?.manifest.provider, provider);
+                  const r = await api.restoreSession({
+                    provider: itemProvider,
+                    backup_dir: settings.backup_dir,
+                    backup_path: backupPath,
+                    codex_dir: settings.codex_dir,
+                    claude_dir: settings.claude_dir,
+                    opencode_dir: settings.opencode_dir,
+                    cursor_dir: settings.cursor_dir,
+                    id: restoreTarget.id,
+                    backup_rollout_relpath: restoreTarget.rollout_relpath,
+                    overwrite: overwrite === "overwrite",
+                  });
+                  if (r.conflict) {
+                    toast.warning("目标会话文件已存在，如需替换请选择「覆盖」后继续");
+                    return;
+                  }
+                  if (r.ok) {
+                    toast.success("已还原");
+                    if (r.desktop_restart_required) {
+                      toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+                    }
+                    setRestoreTarget(null);
+                    setOverwrite("skip");
+                  } else {
+                    console.error("[backup-detail] restoreSession incomplete", r);
+                    toast.error("还原未完整完成");
+                  }
+                } catch (e) {
+                  console.error("[backup-detail] restoreSession error", e);
+                  toast.error("还原会话失败");
+                } finally {
+                  setRestoring(false);
+                }
+              }}
+            >
+              {restoring && <Loader2 className="h-4 w-4 animate-spin" />}
+              {overwrite === "overwrite" ? "覆盖还原" : "还原"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-      <DangerDialog
+      <Dialog
         open={restoreSelectionOpen}
         onOpenChange={(open) => {
+          if (restoring) return;
           setRestoreSelectionOpen(open);
           if (!open) setOverwrite("skip");
         }}
-        title={`还原所选 ${selectedItems.length} 条会话`}
-        confirmText={`还原所选（${selectedItems.length}）`}
-        onConfirm={async () => {
-          if (!settings || !backupPath || selectedItems.length === 0) return;
-          const results = await api.restoreAll({
-            provider,
-            backup_dir: settings.backup_dir,
-            backup_path: backupPath,
-            codex_dir: settings.codex_dir,
-            claude_dir: settings.claude_dir,
-            opencode_dir: settings.opencode_dir,
-            cursor_dir: settings.cursor_dir,
-            targets: selectedItems.map((item) => ({
-              id: item.id,
-              backup_rollout_relpath: item.rollout_relpath,
-            })),
-            overwrite: overwrite === "overwrite",
-          });
-          if (results.some((item) => item.ok && item.desktop_restart_required)) {
-            toast.info("重启 Codex App 后刷新列表；Desktop 项目归属未同步");
-          }
-          const succeeded = results.filter((result) => result.ok).length;
-          const conflicts = results.filter((result) => result.conflict).length;
-          const failed = results.length - succeeded;
-          setSelectedRestoreKeys(new Set());
-          if (failed === 0) {
-            toast.success(`已还原 ${succeeded} 条会话`);
-          } else {
-            const errors = results
-              .filter((result) => !result.ok && result.error)
-              .slice(0, 3)
-              .map((result) => `${result.id.slice(0, 8)}：${result.error}`)
-              .join("；");
-            toast.warning(
-              `已还原 ${succeeded}/${results.length} 条${conflicts ? `，${conflicts} 条冲突` : ""}`,
-              errors ? { description: errors } : undefined,
-            );
-          }
-        }}
       >
-        <div className="space-y-3">
-          <p>只会还原当前勾选的会话，未勾选条目不会被还原或修改。</p>
-          <div>若目标已存在，如何处理：</div>
-          <RadioGroup
-            value={overwrite}
-            onValueChange={(value) => setOverwrite(value as "skip" | "overwrite")}
-            className="gap-1"
-          >
-            <div className="flex items-center gap-2">
-              <RadioGroupItem id="bulk-skip" value="skip" />
-              <Label htmlFor="bulk-skip" className="cursor-pointer">
-                跳过（保留当前数据）
-              </Label>
-            </div>
-            <div className="flex items-center gap-2">
-              <RadioGroupItem id="bulk-overwrite" value="overwrite" />
-              <Label htmlFor="bulk-overwrite" className="cursor-pointer">
-                覆盖（不可撤销）
-              </Label>
-            </div>
-          </RadioGroup>
-        </div>
-      </DangerDialog>
+        <DialogContent
+          onKeyDown={(e) => {
+            if (overwrite === "overwrite" && e.key === "Enter") e.preventDefault();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="flex min-w-0 items-center gap-2 pr-6">
+              {overwrite === "overwrite" ? (
+                <AlertTriangle className="h-5 w-5 shrink-0 text-destructive" />
+              ) : (
+                <RotateCcw className="h-5 w-5 shrink-0 text-muted-foreground" />
+              )}
+              <span className="min-w-0 wrap-anywhere">还原所选 {selectedItems.length} 条会话</span>
+            </DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-3 text-sm text-muted-foreground">
+                <p>只会还原当前勾选的会话，未勾选条目不会被还原或修改。</p>
+                <div>若目标已存在，如何处理：</div>
+                <RadioGroup
+                  value={overwrite}
+                  onValueChange={(value) => setOverwrite(value as "skip" | "overwrite")}
+                  className="gap-1.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <RadioGroupItem id="bulk-skip" value="skip" disabled={restoring} />
+                    <Label htmlFor="bulk-skip" className="cursor-pointer font-normal text-foreground">
+                      跳过（保留当前数据）
+                    </Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <RadioGroupItem id="bulk-overwrite" value="overwrite" disabled={restoring} />
+                    <Label htmlFor="bulk-overwrite" className="cursor-pointer font-normal text-foreground">
+                      覆盖（不可撤销）
+                    </Label>
+                  </div>
+                </RadioGroup>
+                {overwrite === "overwrite" && (
+                  <p className="text-xs text-destructive">覆盖将替换本地同 ID 会话，不可撤销且不会自动备份。</p>
+                )}
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" disabled={restoring} onClick={() => setRestoreSelectionOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={restoring}
+              variant={overwrite === "overwrite" ? "destructive" : "default"}
+              onClick={async () => {
+                if (!settings || !backupPath || selectedItems.length === 0 || restoring) return;
+                setRestoring(true);
+                try {
+                  const results = await api.restoreAll({
+                    provider,
+                    backup_dir: settings.backup_dir,
+                    backup_path: backupPath,
+                    codex_dir: settings.codex_dir,
+                    claude_dir: settings.claude_dir,
+                    opencode_dir: settings.opencode_dir,
+                    cursor_dir: settings.cursor_dir,
+                    targets: selectedItems.map((item) => ({
+                      id: item.id,
+                      backup_rollout_relpath: item.rollout_relpath,
+                    })),
+                    overwrite: overwrite === "overwrite",
+                  });
+                  if (results.some((item) => item.ok && item.desktop_restart_required)) {
+                    toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+                  }
+                  const succeeded = results.filter((result) => result.ok).length;
+                  const conflicts = results.filter((result) => result.conflict).length;
+                  const failed = results.length - succeeded;
+                  setSelectedRestoreKeys(new Set());
+                  if (failed === 0) {
+                    toast.success(`已还原 ${succeeded} 条会话`);
+                  } else {
+                    if (results.some((result) => !result.ok && result.error)) {
+                      console.error("[backup-detail] restoreAll partial errors", results);
+                    }
+                    toast.warning(
+                      `已还原 ${succeeded}/${results.length} 条${conflicts ? `，${conflicts} 条冲突跳过` : ""}`,
+                    );
+                  }
+                  setRestoreSelectionOpen(false);
+                  setOverwrite("skip");
+                } catch (e) {
+                  console.error("[backup-detail] restoreAll error", e);
+                  toast.error("批量还原失败");
+                } finally {
+                  setRestoring(false);
+                }
+              }}
+            >
+              {restoring && <Loader2 className="h-4 w-4 animate-spin" />}
+              {overwrite === "overwrite"
+                ? `覆盖还原所选（${selectedItems.length}）`
+                : `还原所选（${selectedItems.length}）`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
@@ -523,7 +622,9 @@ function toSessionSummary(m: ManifestSession, backupPath: string, provider: Sess
       ? `claude --resume ${m.id}`
       : provider === "opencode"
         ? `opencode --session ${m.id}`
-        : `codex resume ${m.id}`,
+        : provider === "codex"
+          ? `codex resume ${m.id}`
+          : "",
   };
 }
 

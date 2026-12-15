@@ -1,3 +1,5 @@
+import type { ComponentType } from "react";
+import { Bot, Braces, MousePointer2, Orbit, Sparkles } from "lucide-react";
 import type { SessionProvider } from "@/lib/api";
 
 /**
@@ -9,6 +11,14 @@ import type { SessionProvider } from "@/lib/api";
  */
 export type AccentKey = SessionProvider | "global";
 
+export const PROVIDER_ORDER: readonly SessionProvider[] = [
+  "codex",
+  "claude",
+  "opencode",
+  "cursor",
+  "antigravity",
+];
+
 const LABELS: Record<SessionProvider, string> = {
   codex: "Codex",
   claude: "Claude",
@@ -17,10 +27,27 @@ const LABELS: Record<SessionProvider, string> = {
   antigravity: "Antigravity",
 };
 
+const ICONS: Record<SessionProvider, ComponentType<{ className?: string }>> = {
+  codex: Bot,
+  claude: Sparkles,
+  opencode: Braces,
+  cursor: MousePointer2,
+  antigravity: Orbit,
+};
+
 /** 把 provider 标识转成界面文案；未知取值原样返回，便于排查后端新增来源。 */
 export function providerLabel(provider: string | null | undefined): string {
   if (!provider) return "未知";
   return LABELS[provider as SessionProvider] ?? provider;
+}
+
+export function providerIcon(
+  provider: string | null | undefined,
+): ComponentType<{ className?: string }> {
+  if (provider && provider in ICONS) {
+    return ICONS[provider as SessionProvider];
+  }
+  return Bot;
 }
 
 /** 小圆点：分组标题、目录卡、下拉当前项。 */

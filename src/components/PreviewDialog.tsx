@@ -31,6 +31,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { LocalImageAttachments } from "@/components/LocalImageAttachments";
 import { UserMessageContent } from "@/components/UserMessageContent";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -61,9 +62,11 @@ import {
   type Settings,
   type UserPromptBrief,
 } from "@/lib/api";
+import { antigravityBrainDir, antigravityDisplayPath } from "@/lib/antigravity";
 import { copyText } from "@/lib/clipboard";
 import { absoluteTime, formatTimeString, humanTokens } from "@/lib/format";
 import { shouldIgnoreTextEditingHotkey } from "@/lib/keyboard";
+import { accentMark, providerIcon, providerLabel } from "@/lib/providerTheme";
 import { PromptTimeline } from "@/components/PromptTimeline";
 import { PreviewToolbarActions } from "@/components/PreviewToolbarActions";
 import {
@@ -71,7 +74,7 @@ import {
   isSubagentSession,
   type RelatedSubagentSession,
 } from "@/lib/sessionSource";
-import { parseEmbeddedTranscriptPrompt, type EmbeddedTranscriptPrompt } from "@/lib/sessionText";
+import { parseEmbeddedTranscriptPrompt, sessionDisplayTitle, type EmbeddedTranscriptPrompt } from "@/lib/sessionText";
 import {
   buildConversationPreviewRows,
   expandConversationPreviewRows,
@@ -173,6 +176,14 @@ export function PreviewDialog({
 }: Props) {
   const rolloutPath = customRolloutPath ?? session?.rollout_path ?? "";
   const provider = session?.provider ?? "codex";
+  const displayRolloutPath =
+    provider === "antigravity" ? antigravityDisplayPath(rolloutPath) : rolloutPath;
+  const antigravityArtifactsDir =
+    provider === "antigravity" ? antigravityBrainDir(rolloutPath) : null;
+  const ProviderIcon = providerIcon(provider);
+  const displayTitle = session
+    ? sessionDisplayTitle(session.title, session.first_user_message)
+    : "预览会话";
   const [events, setEvents] = useState<PreviewEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
@@ -237,12 +248,18 @@ export function PreviewDialog({
     && lastReport?.status !== "needs_recovery"
     && !isSessionWideMutationFailure(mutationError)
     && (capability !== null && capability.blocked_reasons.length === 0);
-  const sourceLabel = `${isTauriRuntime() ? "本地" : `WebUI · ${window.location.host}`} · ${provider}`;
+  const sourceLabel = `${isTauriRuntime() ? "本地" : `WebUI · ${window.location.host}`} · ${providerLabel(provider)}`;
   const canDeletePreviewEvent = (event: PreviewEvent) => canDeleteEvent(provider, event)
     && (capability?.format !== "paginated" || paginatedTargets([event]).length === 1);
   const relatedSubagents = useMemo(() => {
-    if (!session || session.provider !== "codex" || customRolloutPath) return [];
-    return collectRelatedSubagents(session.id, allSessions);
+    if (
+      !session ||
+      (session.provider !== "codex" && session.provider !== "antigravity") ||
+      customRolloutPath
+    ) {
+      return [];
+    }
+    return collectRelatedSubagents(session.id, allSessions, session.provider);
   }, [allSessions, customRolloutPath, session]);
 
   const previewOnlyMessages = appSettings?.preview_only_messages;
@@ -923,13 +940,23 @@ export function PreviewDialog({
     }
   };
 
-  const copyPath = async () => {
+  const revealArtifacts = async () => {
     if (!rolloutPath) return;
     try {
-      await copyText(rolloutPath);
-      toast.success("已复制 rollout 路径");
+      await api.revealCwd(rolloutPath);
+    } catch (e: unknown) {
+      console.error("[preview] revealArtifacts failed", e);
+      toast.error("打开产物目录失败");
+    }
+  };
+
+  const copyPath = async () => {
+    if (!displayRolloutPath) return;
+    try {
+      await copyText(displayRolloutPath);
+      toast.success("已复制会话路径");
     } catch (e: any) {
-      toast.error("复制 rollout 路径失败：" + String(e?.message ?? e));
+      toast.error("复制会话路径失败：" + String(e?.message ?? e));
     }
   };
 
@@ -1282,15 +1309,15 @@ export function PreviewDialog({
       >
         <DialogHeader className="relative min-w-0 border-b border-border/60 px-6 pb-3.5 pt-4 after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-gradient-to-r after:from-transparent after:via-border/50 after:to-transparent">
           <div className="flex items-start gap-3.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border/60 bg-gradient-to-br from-muted to-muted/40 shadow-sm">
-              <Sparkles className="h-[18px] w-[18px] text-muted-foreground" />
+            <div className={cn("flex h-10 w-10 shrink-0 items-center justify-center rounded-xl shadow-sm", accentMark[provider])}>
+              <ProviderIcon className="h-[18px] w-[18px]" />
             </div>
             <div className="min-w-0 flex-1">
               <DialogTitle
                 className="truncate pr-4 text-[15px] font-semibold tracking-tight"
-                title={session?.title || "预览会话"}
+                title={displayTitle}
               >
-                {session?.title || "预览会话"}
+                {displayTitle}
               </DialogTitle>
               <DialogDescription className="sr-only">
                 查看会话消息、过程事件和对话时间线。
@@ -1317,11 +1344,10 @@ export function PreviewDialog({
                   )}
                   <Dot />
                   <span className="text-[11px] text-muted-foreground">
-                    {onlyMsg ? "筛选后对话/状态" : "筛选后事件"} <span className="tabular-nums text-foreground/80">{filtered.length}</span>
-                    <span className="mx-1 text-muted-foreground/50">/</span>
-                    {done ? "全部已加载" : "部分已加载"}
+                    <span className="tabular-nums text-foreground/80">{filtered.length}</span>{" "}
+                    条{onlyMsg ? "消息" : "事件"}
                     <span className="ml-1 text-muted-foreground/70">
-                      {!done ? "· 滚动加载更多" : "· 已到末尾"}
+                      {!done ? "· 向下滚动加载更多" : "· 已全部加载"}
                     </span>
                   </span>
                 </div>
@@ -1465,6 +1491,7 @@ export function PreviewDialog({
               onCopySessionId={copySessionId}
               onCopyResume={copyResume}
               onRevealDirectory={reveal}
+              onRevealArtifacts={antigravityArtifactsDir ? revealArtifacts : undefined}
               onOpenEditHistory={openEditHistory}
               onCopyPath={copyPath}
               onRefresh={() => void reloadPreservingView()}
@@ -1501,8 +1528,13 @@ export function PreviewDialog({
             onPointerDownCapture={() => { completedTimelineJumpRef.current = null; }}
           >
             <div ref={contentRef} className="mx-auto w-full max-w-3xl min-w-0 space-y-4 overflow-x-hidden px-6 py-6">
-              {!onlyMsg && relatedSubagents.length > 0 && (
-                <SubagentOverview key={session?.id} items={relatedSubagents} />
+              {(!onlyMsg || provider === "antigravity") && relatedSubagents.length > 0 && (
+                <SubagentOverview
+                  key={`${session?.id}:${onlyMsg ? "msg" : "all"}`}
+                  items={relatedSubagents}
+                  label={provider === "antigravity" ? "子会话" : "子智能体"}
+                  defaultOpen={!onlyMsg}
+                />
               )}
 
               {filtered.length === 0 && !loading && (onlyMsg || relatedSubagents.length === 0) && (
@@ -1618,12 +1650,12 @@ export function PreviewDialog({
     <Dialog open={sessionInfoOpen} onOpenChange={setSessionInfoOpen}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[640px]">
         <DialogHeader><DialogTitle>会话信息</DialogTitle><DialogDescription className="sr-only">数据来源与编辑状态。</DialogDescription></DialogHeader>
-        <dl className="space-y-2 break-all text-xs"><dt className="text-muted-foreground">来源</dt><dd>{sourceLabel}</dd><dt className="text-muted-foreground">会话 ID</dt><dd className="font-mono">{session?.id}</dd><dt className="text-muted-foreground">路径</dt><dd className="font-mono">{rolloutPath}</dd><dt className="text-muted-foreground">工作目录</dt><dd>{session?.cwd}</dd><dt className="text-muted-foreground">已加载 / 总底层记录</dt><dd>{events.length} / {totalEvents || "未知"}</dd></dl>
+        <dl className="space-y-2 break-all text-xs"><dt className="text-muted-foreground">来源</dt><dd>{sourceLabel}</dd><dt className="text-muted-foreground">会话 ID</dt><dd className="font-mono">{session?.id}</dd><dt className="text-muted-foreground">会话路径</dt><dd className="font-mono">{displayRolloutPath}</dd>{antigravityArtifactsDir && <><dt className="text-muted-foreground">产物目录</dt><dd className="font-mono">{antigravityArtifactsDir}</dd></>}<dt className="text-muted-foreground">工作目录</dt><dd>{session?.cwd}</dd><dt className="text-muted-foreground">已加载 / 总底层记录</dt><dd>{events.length} / {totalEvents || "未知"}</dd></dl>
         {!!capability?.blocked_reasons.length && <div className="space-y-2 rounded-md border p-3 text-xs"><strong>编辑暂不可用</strong>{capability.blocked_reasons.map((reason, i) => <p key={i} className="break-all">{reason}</p>)}<Button variant="outline" size="sm" disabled={mutating || loading} onClick={() => void reloadPreservingView()}>重新检查</Button></div>}
         {capability?.projection && <details className="rounded-md border p-3 text-xs"><summary className="cursor-pointer">日志身份与投影同步详情</summary><p className="my-2">{capability.projection.message}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(capability.projection, null, 2)}</pre></details>}
         {capability?.diagnostics?.map((reason, i) => <div key={i} className="break-all rounded-md border border-amber-500/40 p-3 text-xs">{reason}</div>)}
         {!!capability?.content_mappings?.length && <details className="rounded-md border p-3 text-xs"><summary className="cursor-pointer">内容块映射依据 · 正常 {contentMappingCounts(capability.content_mappings).matched} / 不支持 {contentMappingCounts(capability.content_mappings).unsupported} / 不一致 {contentMappingCounts(capability.content_mappings).inconsistent}</summary><p className="my-2 text-muted-foreground">索引与差异位置从 0 开始；正文差异偏移按 UTF-8 字节计。这里只展示结构，不包含正文或媒体数据。</p>{capability.content_mappings.map((mapping) => <details key={`${mapping.turn_id}:${mapping.item_id}:${mapping.context_ordinal}`} className="mt-2 border-t pt-2"><summary className="cursor-pointer break-all">消息 {mapping.item_id} · {mapping.status === "matched" ? "已对应" : mapping.status === "inconsistent" ? "正文不一致" : "映射尚未支持"}</summary><div className="my-2 space-y-1">{([["edit_text", "改写文本块"], ["delete_message", "删除消息"], ["delete_turn", "删除整轮"]] as const).map(([key, label]) => <div key={key}>{label}：{mapping.operations[key].supported ? "映射允许，执行前仍检查依赖与冲突" : mapping.operations[key].reason}</div>)}</div><pre className="mt-2 whitespace-pre-wrap break-all">{JSON.stringify(mapping, null, 2)}</pre></details>)}</details>}
-        {lastReport && <div className="space-y-2 rounded-md border p-3 text-xs"><strong>{lastReport.status === "needs_recovery" ? "需要处理" : "本地修改已保存"}</strong><div className="break-all">操作 {lastReport.op_id}</div><div>改写 {lastReport.changed_lines} · 删除 {lastReport.deleted_lines} · 恢复 {lastReport.restored_lines} 条底层记录</div><div>{lastReport.warning}</div><p>{lastReport.status === "needs_recovery" ? "提交尚未完成核对，请先查看操作记录与恢复状态。" : "已保存本地会话与相关投影。"}本次操作未自动执行原生读取或 Codex App 冷启动验证；测试样本的验证结果不代表当前会话已验收。</p><Button variant="outline" size="sm" onClick={() => { setSessionInfoOpen(false); openEditHistory(); }}>查看编辑历史与恢复</Button></div>}
+        {lastReport && <div className="space-y-2 rounded-md border p-3 text-xs"><strong>{lastReport.status === "needs_recovery" ? "需要处理" : "本地修改已保存"}</strong><div className="break-all">操作 {lastReport.op_id}</div><div>改写 {lastReport.changed_lines} · 删除 {lastReport.deleted_lines} · 恢复 {lastReport.restored_lines} 条底层记录</div><div>{lastReport.warning}</div><p>{lastReport.status === "needs_recovery" ? "提交尚未完成核对，请先查看操作记录与恢复状态。" : "本地修改已保存，如该会话已在对应客户端打开，请重新加载会话以查看最新内容。"}</p><Button variant="outline" size="sm" onClick={() => { setSessionInfoOpen(false); openEditHistory(); }}>查看编辑历史与恢复</Button></div>}
       </DialogContent>
     </Dialog>
     <PreviewMutationDialogs
@@ -1748,10 +1780,18 @@ function EventBubble({ e, actions }: { e: PreviewEvent; actions: NodeActionSet }
   return <DefaultBubble e={e} ts={ts} actions={actions} />;
 }
 
-function SubagentOverview({ items }: { items: RelatedSubagentSession[] }) {
-  const [open, setOpen] = useState(true);
+function SubagentOverview({
+  items,
+  label = "子智能体",
+  defaultOpen = true,
+}: {
+  items: RelatedSubagentSession[];
+  label?: string;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
-    <section className="border-y border-border/70 bg-background/30" aria-label="子智能体概览">
+    <section className="border-y border-border/70 bg-background/30" aria-label={`${label}概览`}>
       <button
         type="button"
         className="flex w-full items-center gap-2 px-1 py-2.5 text-left text-xs hover:text-foreground"
@@ -1759,7 +1799,7 @@ function SubagentOverview({ items }: { items: RelatedSubagentSession[] }) {
         onClick={() => setOpen((value) => !value)}
       >
         <Network className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-400" />
-        <span className="font-medium">子智能体</span>
+        <span className="font-medium">{label}</span>
         <span className="tabular-nums text-muted-foreground">{items.length}</span>
         <ChevronDown
           className={cn(
@@ -1781,7 +1821,7 @@ function SubagentOverview({ items }: { items: RelatedSubagentSession[] }) {
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                  <span className="font-medium">{item.nickname ?? "子智能体"}</span>
+                  <span className="font-medium">{item.nickname ?? label}</span>
                   <span className="font-mono text-[10px] text-muted-foreground" title={item.id}>
                     {item.id.slice(0, 8)}
                   </span>
@@ -1794,9 +1834,11 @@ function SubagentOverview({ items }: { items: RelatedSubagentSession[] }) {
                     L{item.depth}
                   </span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-foreground/70" title={item.agentPath}>
-                  {item.agentPath}
-                </div>
+                {item.agentPath && (
+                  <div className="mt-0.5 truncate font-mono text-[11px] text-foreground/70" title={item.agentPath}>
+                    {item.agentPath}
+                  </div>
+                )}
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
                   <span>开始 {absoluteTime(item.createdAt)}</span>
                   <span>最后活动 {absoluteTime(item.updatedAt)}</span>
@@ -2070,7 +2112,7 @@ function AssistantBubble({
       <Avatar role="assistant" />
       <div className="flex min-w-0 max-w-[85%] flex-col overflow-hidden">
         <div className="mb-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>Assistant</span>
+          <span>助手</span>
           <EventSourceBadge e={e} />
           {ts && <span className="font-mono">· {ts}</span>}
           <NodeActionButtons event={e} actions={actions} />
@@ -2118,6 +2160,7 @@ function ReasoningBubble({ e, ts, actions }: { e: PreviewEvent; ts: string; acti
 function ToolBubble({ e, ts, actions }: { e: PreviewEvent; ts: string; actions: NodeActionSet }) {
   const [open, setOpen] = useState(false);
   const isCall = e.role === "tool_call";
+  const images = canonicalMessageImages(e);
   return (
     <div className="group flex gap-3">
       <div
@@ -2131,12 +2174,19 @@ function ToolBubble({ e, ts, actions }: { e: PreviewEvent; ts: string; actions: 
       <div className="min-w-0 flex-1">
         <div className="flex w-full items-center gap-2 rounded-md border bg-card px-3 py-2 text-left text-xs shadow-sm hover:bg-accent">
           <button
+            type="button"
+            aria-expanded={open}
             onClick={() => setOpen((x) => !x)}
             className="flex min-w-0 flex-1 items-center gap-2 text-left"
           >
             <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-180")} />
             <span className="font-medium">{isCall ? "工具调用" : "工具返回"}</span>
             <span className="truncate font-mono text-muted-foreground">{e.kind}</span>
+            {images.length > 0 && (
+              <Badge variant="outline" className="h-4 shrink-0 px-1 py-0 text-[10px] font-normal">
+                {images.length} 图
+              </Badge>
+            )}
             <span className="ml-auto min-w-0 flex-1 truncate text-muted-foreground">
               {e.text_summary || ""}
             </span>
@@ -2144,6 +2194,9 @@ function ToolBubble({ e, ts, actions }: { e: PreviewEvent; ts: string; actions: 
           </button>
           <NodeActionButtons event={e} actions={actions} />
         </div>
+        {images.length > 0 && (
+          <LocalImageAttachments images={images} className="mb-0 mt-2 justify-start" />
+        )}
         {open && (
           <div className="mt-1.5 overflow-auto rounded-md border bg-card p-3 text-xs">
             <JsonView
@@ -2158,19 +2211,82 @@ function ToolBubble({ e, ts, actions }: { e: PreviewEvent; ts: string; actions: 
   );
 }
 
+function extractMetaBodyText(e: PreviewEvent): string {
+  const raw = e.raw as { content?: unknown; message?: { content?: unknown } } | null;
+  if (typeof raw?.content === "string" && raw.content.trim()) {
+    return raw.content.trim();
+  }
+  const fromMessage = extractText(e).trim();
+  if (fromMessage && fromMessage !== e.kind) {
+    return fromMessage;
+  }
+  const summary = e.text_summary?.trim() ?? "";
+  return summary && summary !== e.kind ? summary : "";
+}
+
+function metaKindLabel(kind: string): string {
+  if (kind === "system_message") return "系统指令";
+  if (kind === "checkpoint") return "检查点";
+  return kind;
+}
+
 function MetaLine({ e, ts, actions }: { e: PreviewEvent; ts: string; actions: NodeActionSet }) {
+  const [open, setOpen] = useState(false);
+  const body = extractMetaBodyText(e);
+  const images = canonicalMessageImages(e);
+  const summary =
+    e.text_summary && e.text_summary.trim() !== e.kind
+      ? e.text_summary.trim()
+      : body.split(/\r?\n/, 1)[0]?.slice(0, 120) ?? "";
+  const expandable = Boolean(body) || images.length > 0;
   return (
-    <div className="group my-2 flex items-center gap-3">
-      <div className="h-px flex-1 bg-border" />
-      <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-        <Badge variant="outline" className="h-5 font-normal">
-          {e.kind}
-        </Badge>
-        {e.text_summary && <span className="truncate">{e.text_summary}</span>}
-        {ts && <span className="font-mono">{ts}</span>}
-        <NodeActionButtons event={e} actions={actions} />
+    <div className="group my-2 space-y-1.5">
+      <div className="flex items-center gap-3">
+        <div className="h-px flex-1 bg-border" />
+        <div className="flex min-w-0 max-w-[85%] items-center gap-1.5 text-[11px] text-muted-foreground">
+          {expandable ? (
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpen((value) => !value)}
+              className="flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/60 hover:text-foreground"
+            >
+              <ChevronDown className={cn("h-3 w-3 shrink-0 transition-transform", open && "rotate-180")} />
+              <Badge variant="outline" className="h-5 shrink-0 font-normal">
+                {metaKindLabel(e.kind)}
+              </Badge>
+              {images.length > 0 && (
+                <Badge variant="outline" className="h-4 shrink-0 px-1 py-0 text-[10px] font-normal">
+                  {images.length} 图
+                </Badge>
+              )}
+              {summary && <span className="min-w-0 truncate">{summary}</span>}
+            </button>
+          ) : (
+            <>
+              <Badge variant="outline" className="h-5 shrink-0 font-normal">
+                {metaKindLabel(e.kind)}
+              </Badge>
+              {summary && <span className="min-w-0 truncate">{summary}</span>}
+            </>
+          )}
+          {ts && <span className="shrink-0 font-mono">{ts}</span>}
+          <NodeActionButtons event={e} actions={actions} />
+        </div>
+        <div className="h-px flex-1 bg-border" />
       </div>
-      <div className="h-px flex-1 bg-border" />
+      {open && expandable && (
+        <div className="mx-auto max-w-2xl space-y-2 rounded-md border bg-card/80 p-3 text-xs text-foreground/90">
+          {images.length > 0 && (
+            <LocalImageAttachments images={images} className="mb-0 justify-start" />
+          )}
+          {body && (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-muted-foreground">
+              {body}
+            </pre>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -2301,9 +2417,9 @@ function Dot() {
 
 function EventSourceBadge({ e }: { e: PreviewEvent }) {
   const showTechnical = useContext(PreviewTechnicalContext);
+  if (!showTechnical) return null;
   const outer = rawType(e);
   const payload = payloadType(e);
-  if (payload === "item_completed" && !showTechnical) return null;
   if (outer !== "event_msg" && outer !== "response_item") return null;
   if (payload !== "user_message" && payload !== "agent_message" && payload !== "message" && payload !== "item_completed") return null;
 

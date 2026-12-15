@@ -18,7 +18,9 @@ import {
   type SessionConversionMode,
   type SessionSummary,
 } from "@/lib/api";
+import { copyText } from "@/lib/clipboard";
 import { sessionDisplayTitle } from "@/lib/sessionText";
+import { cn } from "@/lib/utils";
 import { useSettings } from "@/stores/settings";
 import { toast } from "sonner";
 
@@ -33,10 +35,10 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [conversionMode, setConversionMode] = useState<SessionConversionMode>("simple");
-  // Cursor 只出不进，两个目标都可选；Codex 与 Claude 各自只有一个可能的目标。
-  const isCursorSource = target?.provider === "cursor";
+  // Cursor 与 Antigravity 只出不进，两个目标都可选；Codex 与 Claude 各自只有一个可能的目标。
+  const isMultiTargetSource = target?.provider === "cursor" || target?.provider === "antigravity";
   const [targetProvider, setTargetProvider] = useState<CoreSessionProvider>("claude");
-  const effectiveTarget: CoreSessionProvider = isCursorSource
+  const effectiveTarget: CoreSessionProvider = isMultiTargetSource
     ? targetProvider
     : target?.provider === "codex"
       ? "claude"
@@ -46,6 +48,7 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
     codex: "Codex",
     claude: "Claude Code",
     cursor: "Cursor",
+    antigravity: "Antigravity",
   };
   const targetProviderLabel = providerLabels[effectiveTarget];
   const sourceProviderLabel = providerLabels[target?.provider ?? ""] ?? "会话";
@@ -76,6 +79,8 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
         codex_dir: settings.codex_dir,
         claude_dir: settings.claude_dir,
         cursor_dir: settings.cursor_dir,
+        antigravity_dir: settings.antigravity_dir,
+        antigravity_app_dir: settings.antigravity_app_dir || undefined,
         source_provider: target.provider,
         target_provider: effectiveTarget,
         rollout_path: target.rollout_path,
@@ -94,9 +99,19 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
         .filter(Boolean)
         .join("，");
       toast.success(`已转换为 ${targetProviderLabel} 会话（${report.imported_messages} 条消息）`, {
-        description: [dropped, `恢复命令：${report.resume_command}`]
+        description: [dropped, report.resume_command ? `续聊命令：${report.resume_command}` : null]
           .filter(Boolean)
           .join("\n"),
+        action: report.resume_command
+          ? {
+              label: "复制续聊",
+              onClick: () => {
+                void copyText(report.resume_command)
+                  .then(() => toast.success("已复制续聊命令"))
+                  .catch((error) => console.error("[convert] copy resume failed", error));
+              },
+            }
+          : undefined,
       });
       for (const warning of report.warnings) {
         toast.warning(warning);
@@ -125,7 +140,7 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
           </DialogDescription>
         </DialogHeader>
 
-        {isCursorSource && (
+        {isMultiTargetSource && (
           <div className="space-y-2">
             <span className="text-sm font-medium text-foreground">转换目标</span>
             <RadioGroup
@@ -133,18 +148,26 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
               onValueChange={(value) => setTargetProvider(value as CoreSessionProvider)}
               className="flex gap-2"
             >
-              {(["claude", "codex"] as const).map((value) => (
-                <Label
-                  key={value}
-                  htmlFor={`convert-to-${value}`}
-                  className="flex flex-1 cursor-pointer items-center gap-2 rounded-md border bg-muted/30 p-3"
-                >
-                  <RadioGroupItem id={`convert-to-${value}`} value={value} />
-                  <span className="text-sm font-medium text-foreground">
-                    {providerLabels[value]}
-                  </span>
-                </Label>
-              ))}
+              {(["claude", "codex"] as const).map((value) => {
+                const selected = targetProvider === value;
+                return (
+                  <Label
+                    key={value}
+                    htmlFor={`convert-to-${value}`}
+                    className={cn(
+                      "flex flex-1 cursor-pointer items-center gap-2 rounded-md border p-3 transition-colors",
+                      selected
+                        ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
+                        : "bg-muted/30 hover:bg-muted/50",
+                    )}
+                  >
+                    <RadioGroupItem id={`convert-to-${value}`} value={value} />
+                    <span className="text-sm font-medium text-foreground">
+                      {providerLabels[value]}
+                    </span>
+                  </Label>
+                );
+              })}
             </RadioGroup>
           </div>
         )}
@@ -156,7 +179,12 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
         >
           <Label
             htmlFor="convert-simple"
-            className="flex cursor-pointer items-start gap-3 rounded-md border bg-muted/30 p-3"
+            className={cn(
+              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+              conversionMode === "simple"
+                ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
+                : "bg-muted/30 hover:bg-muted/50",
+            )}
           >
             <RadioGroupItem id="convert-simple" value="simple" className="mt-0.5" />
             <span className="space-y-1">
@@ -168,7 +196,12 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
           </Label>
           <Label
             htmlFor="convert-native"
-            className="flex cursor-pointer items-start gap-3 rounded-md border bg-muted/30 p-3"
+            className={cn(
+              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+              conversionMode === "native"
+                ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
+                : "bg-muted/30 hover:bg-muted/50",
+            )}
           >
             <RadioGroupItem id="convert-native" value="native" className="mt-0.5" />
             <span className="space-y-1">

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { Toaster } from "sonner";
 
@@ -25,6 +25,7 @@ export default function App() {
   const settingsError = useSettings((s) => s.error);
   const initTheme = useTheme((s) => s.init);
   const toggleTheme = useTheme((s) => s.toggle);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const defaultProvider = webuiDefaultProvider();
   // OpenCode 与 Antigravity 没有修复页（Antigravity 仅只读会话页），落回 Codex；其余 provider 都有自己的。
   const defaultRepairProvider =
@@ -52,6 +53,13 @@ export default function App() {
         toggleTheme();
       },
     },
+    {
+      combo: "mod+,",
+      handler: (e) => {
+        e.preventDefault();
+        setSettingsOpen((open) => !open);
+      },
+    },
   ]);
 
   return (
@@ -59,7 +67,7 @@ export default function App() {
       tooltipDelayDuration={200}
       className="h-full min-h-0 overflow-hidden"
     >
-      <Sidebar />
+      <Sidebar settingsOpen={settingsOpen} onSettingsOpenChange={setSettingsOpen} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <Suspense fallback={<RouteLoading />}>
           <Routes>

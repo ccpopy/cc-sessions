@@ -33,5 +33,36 @@ test("confirmation click prevents duplicate writes, retains failure and allows a
     await act(async () => { button().click(); });
     assert.equal(calls, 2);
     assert.deepEqual(closed, [false]);
-  } finally { await act(async () => root.unmount()); dom.window.close(); }
+  } finally { await act(async () => root.unmount()); }
 });
+
+test("reopening DangerDialog clears stale error messages from an earlier failure", async () => {
+  const root = createRoot(document.getElementById("root")!);
+  const render = (open: boolean) =>
+    act(async () => {
+      root.render(
+        <DangerDialog
+          open={open}
+          onOpenChange={() => {}}
+          title="删除会话"
+          confirmText="确认删除"
+          onConfirm={() => Promise.reject(new Error("STALE_DIALOG_ERROR"))}
+        >
+          确认删除
+        </DangerDialog>,
+      );
+    });
+  try {
+    await render(true);
+    const button = () => [...document.querySelectorAll("button")].find((b) => b.textContent === "确认删除")!;
+    await act(async () => { button().click(); });
+    assert.ok(document.body.textContent?.includes("STALE_DIALOG_ERROR"));
+    await render(false);
+    await render(true);
+    assert.equal(document.body.textContent?.includes("STALE_DIALOG_ERROR"), false);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+test.after(() => dom.window.close());

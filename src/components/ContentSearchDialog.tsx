@@ -9,10 +9,13 @@ import {
   type SessionSummary,
 } from "@/lib/api";
 import { formatTimeString, highlight, humanBytes } from "@/lib/format";
+import { accentBadgeFor } from "@/lib/providerTheme";
 import { sessionIdentity } from "@/lib/sessionIdentity";
 import { sessionDisplayTitle } from "@/lib/sessionText";
+import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -32,6 +35,7 @@ type Props = {
   opencodeDir: string;
   cursorDir: string;
   antigravityDir: string;
+  antigravityAppDir?: string;
   showSubagentSessions: boolean;
   showArchivedSessions: boolean;
   rolloutPaths: readonly string[];
@@ -51,6 +55,7 @@ export function ContentSearchDialog({
   opencodeDir,
   cursorDir,
   antigravityDir,
+  antigravityAppDir,
   showSubagentSessions,
   showArchivedSessions,
   rolloutPaths,
@@ -78,6 +83,7 @@ export function ContentSearchDialog({
     opencodeDir,
     cursorDir,
     antigravityDir,
+    antigravityAppDir ?? "",
     showSubagentSessions,
     showArchivedSessions,
     rolloutPaths,
@@ -235,6 +241,7 @@ export function ContentSearchDialog({
         opencodeDir,
         cursorDir,
         antigravityDir,
+        antigravityAppDir: antigravityAppDir || undefined,
         query: normalized,
         rolloutPaths,
       });
@@ -280,11 +287,15 @@ export function ContentSearchDialog({
     onOpenChange(next);
   };
 
+  const providerBadge = accentBadgeFor(provider);
   const scopeLabel = showSubagentSessions
-    ? provider === "opencode" ? "子会话" : "子代理"
-    : provider === "codex" && showArchivedSessions
+    ? provider === "opencode" || provider === "antigravity"
+      ? "子会话"
+      : "子代理"
+    : showArchivedSessions && provider !== "claude"
       ? "已归档"
       : "主会话";
+  const queryTooShort = !running && query.trim().length === 1;
 
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
@@ -297,8 +308,11 @@ export function ContentSearchDialog({
             <div className="min-w-0">
               <DialogTitle className="text-[15px] leading-tight">对话全文搜索</DialogTitle>
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                <Badge variant="outline" className="h-5 px-1.5 text-[10px] font-normal">
-                  {provider === "codex" ? "Codex" : provider === "claude" ? "Claude" : "OpenCode"}
+                <Badge
+                  variant="outline"
+                  className={cn("h-5 px-1.5 text-[10px] font-normal", providerBadge.className)}
+                >
+                  {providerBadge.label}
                 </Badge>
                 <Badge variant="secondary" className="h-5 px-1.5 text-[10px] font-normal">
                   {scopeLabel}
@@ -348,9 +362,16 @@ export function ContentSearchDialog({
             )}
           </div>
 
+          {queryTooShort && (
+            <p className="mt-2 text-xs text-muted-foreground">至少输入 2 个字符开始搜索</p>
+          )}
           {provider === "codex" && (
-            <label className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
-              <input type="checkbox" checked={rawEvents} disabled={running} onChange={(e) => setRawEvents(e.target.checked)} />
+            <label className="mt-3 flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Checkbox
+                checked={rawEvents}
+                disabled={running}
+                onCheckedChange={(checked) => setRawEvents(checked === true)}
+              />
               底层事件（包含上下文与旧快照）
             </label>
           )}

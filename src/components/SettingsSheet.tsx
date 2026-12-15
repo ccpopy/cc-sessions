@@ -40,12 +40,20 @@ import { useMemoryDraft } from "@/stores/memoryDraft";
 import { toast } from "sonner";
 
 type Props = {
-  trigger?: ReactNode;
+  trigger?: ReactNode | null;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 };
 
 const DEFAULT_DOWNLOAD_MIRROR = "https://ghproxy.net/";
 
-export function SettingsSheet({ trigger }: Props) {
+export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: Props) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const sheetOpen = controlledOpen ?? uncontrolledOpen;
+  const handleOpenChange = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
   const settings = useSettings((s) => s.settings);
   const save = useSettings((s) => s.save);
   const load = useSettings((s) => s.load);
@@ -56,6 +64,7 @@ export function SettingsSheet({ trigger }: Props) {
   const [opencode, setOpenCode] = useState("");
   const [cursor, setCursor] = useState("");
   const [antigravity, setAntigravity] = useState("");
+  const [antigravityApp, setAntigravityApp] = useState("");
   const [backup, setBackup] = useState("");
   const [updateProxy, setUpdateProxy] = useState("");
   const [updateMirror, setUpdateMirror] = useState(DEFAULT_DOWNLOAD_MIRROR);
@@ -65,6 +74,7 @@ export function SettingsSheet({ trigger }: Props) {
   const [opencodeValidation, setOpenCodeValidation] = useState<DirValidation | null>(null);
   const [cursorValidation, setCursorValidation] = useState<DirValidation | null>(null);
   const [antigravityValidation, setAntigravityValidation] = useState<DirValidation | null>(null);
+  const [antigravityAppValidation, setAntigravityAppValidation] = useState<DirValidation | null>(null);
   const [updateState, setUpdateState] = useState<UpdateCheckResult>({ state: "idle" });
   const [currentVersion, setCurrentVersion] = useState("");
   const [currentVersionError, setCurrentVersionError] = useState("");
@@ -80,25 +90,34 @@ export function SettingsSheet({ trigger }: Props) {
     setOpenCode(settings.opencode_dir);
     setCursor(settings.cursor_dir);
     setAntigravity(settings.antigravity_dir ?? "");
+    setAntigravityApp(settings.antigravity_app_dir ?? "");
     setBackup(settings.backup_dir);
     setUpdateProxy(settings.update_network?.proxy_url ?? "");
     setUpdateMirror(settings.update_network?.download_mirror ?? DEFAULT_DOWNLOAD_MIRROR);
   }, [settings]);
 
   useEffect(() => {
+    if (!sheetOpen) return;
+    let cancelled = false;
     api.appVersion()
       .then((version) => {
+        if (cancelled) return;
         setCurrentVersion(version);
         setCurrentVersionError("");
       })
       .catch((e: any) => {
+        if (cancelled) return;
         setCurrentVersion("");
         setCurrentVersionError(String(e?.message ?? e));
       });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [sheetOpen]);
 
   useEffect(() => {
-    if (!codex) {
+    if (!sheetOpen) return;
+    if (!codex.trim()) {
       setCodexValidation(null);
       setCodexSqliteStatus(null);
       return;
@@ -121,56 +140,112 @@ export function SettingsSheet({ trigger }: Props) {
       cancelled = true;
       window.clearTimeout(id);
     };
-  }, [codex, codexSqliteDir]);
+  }, [sheetOpen, codex, codexSqliteDir]);
 
   useEffect(() => {
-    if (!claude) return;
+    if (!sheetOpen) return;
+    if (!claude.trim()) {
+      setClaudeValidation(null);
+      return;
+    }
+    let cancelled = false;
     const id = window.setTimeout(async () => {
       try {
         const v = await api.validateClaudeDir(claude);
-        setClaudeValidation(v);
+        if (!cancelled) setClaudeValidation(v);
       } catch {
-        setClaudeValidation(null);
+        if (!cancelled) setClaudeValidation(null);
       }
     }, 200);
-    return () => window.clearTimeout(id);
-  }, [claude]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [sheetOpen, claude]);
 
   useEffect(() => {
-    if (!opencode) return;
+    if (!sheetOpen) return;
+    if (!opencode.trim()) {
+      setOpenCodeValidation(null);
+      return;
+    }
+    let cancelled = false;
     const id = window.setTimeout(async () => {
       try {
-        setOpenCodeValidation(await api.validateOpenCodeDir(opencode));
+        const v = await api.validateOpenCodeDir(opencode);
+        if (!cancelled) setOpenCodeValidation(v);
       } catch {
-        setOpenCodeValidation(null);
+        if (!cancelled) setOpenCodeValidation(null);
       }
     }, 200);
-    return () => window.clearTimeout(id);
-  }, [opencode]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [sheetOpen, opencode]);
 
   useEffect(() => {
-    if (!cursor) return;
+    if (!sheetOpen) return;
+    if (!cursor.trim()) {
+      setCursorValidation(null);
+      return;
+    }
+    let cancelled = false;
     const id = window.setTimeout(async () => {
       try {
-        setCursorValidation(await api.validateCursorDir(cursor));
+        const v = await api.validateCursorDir(cursor);
+        if (!cancelled) setCursorValidation(v);
       } catch {
-        setCursorValidation(null);
+        if (!cancelled) setCursorValidation(null);
       }
     }, 200);
-    return () => window.clearTimeout(id);
-  }, [cursor]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [sheetOpen, cursor]);
 
   useEffect(() => {
-    if (!antigravity) return;
+    if (!sheetOpen) return;
+    if (!antigravity.trim()) {
+      setAntigravityValidation(null);
+      return;
+    }
+    let cancelled = false;
     const id = window.setTimeout(async () => {
       try {
-        setAntigravityValidation(await api.validateAntigravityDir(antigravity));
+        const v = await api.validateAntigravityDir(antigravity);
+        if (!cancelled) setAntigravityValidation(v);
       } catch {
-        setAntigravityValidation(null);
+        if (!cancelled) setAntigravityValidation(null);
       }
     }, 200);
-    return () => window.clearTimeout(id);
-  }, [antigravity]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [sheetOpen, antigravity]);
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    if (!antigravityApp.trim()) {
+      setAntigravityAppValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const id = window.setTimeout(async () => {
+      try {
+        const v = await api.validateAntigravityDir(antigravityApp.trim());
+        if (!cancelled) setAntigravityAppValidation(v);
+      } catch {
+        if (!cancelled) setAntigravityAppValidation(null);
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [sheetOpen, antigravityApp]);
 
   const pick = async (setter: (s: string) => void, cur: string) => {
     const picked = await pickDirectoryPath({ defaultPath: cur });
@@ -198,6 +273,10 @@ export function SettingsSheet({ trigger }: Props) {
     setAntigravity(await api.defaultAntigravityDir());
   };
 
+  const restoreAntigravityAppDefault = () => {
+    setAntigravityApp("");
+  };
+
   const persistSettings = async () => {
     await save({
       codex_dir: codex,
@@ -206,6 +285,7 @@ export function SettingsSheet({ trigger }: Props) {
       opencode_dir: opencode,
       cursor_dir: cursor,
       antigravity_dir: antigravity,
+      antigravity_app_dir: antigravityApp.trim(),
       backup_dir: backup,
       update_network: updateNetwork(),
     });
@@ -275,8 +355,8 @@ export function SettingsSheet({ trigger }: Props) {
 
   return (
     <>
-    <Sheet>
-      {trigger ? <SheetTrigger asChild>{trigger}</SheetTrigger> : defaultTrigger}
+    <Sheet open={sheetOpen} onOpenChange={handleOpenChange}>
+      {trigger === null ? null : trigger ? <SheetTrigger asChild>{trigger}</SheetTrigger> : defaultTrigger}
       <SheetContent
         side="right"
         className="flex h-full w-[440px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[440px]"
@@ -395,6 +475,19 @@ export function SettingsSheet({ trigger }: Props) {
           <Separator />
 
           <DirField
+            label="Claude 目录"
+            value={claude}
+            onChange={setClaude}
+            placeholder={"C:\\Users\\<me>\\.claude"}
+            onPick={() => pick(setClaude, claude)}
+            onRestoreDefault={restoreClaudeDefault}
+          >
+            <ValidationBadge v={claudeValidation} provider="claude" />
+          </DirField>
+
+          <Separator />
+
+          <DirField
             label="OpenCode 数据目录"
             value={opencode}
             onChange={setOpenCode}
@@ -417,30 +510,38 @@ export function SettingsSheet({ trigger }: Props) {
           >
             <ValidationBadge v={cursorValidation} provider="cursor" />
           </DirField>
+
           <Separator />
 
-          <DirField
-            label="Antigravity CLI 目录"
-            value={antigravity}
-            onChange={setAntigravity}
-            placeholder={"C:\\Users\\<me>\\.gemini\\antigravity-cli"}
-            onPick={() => pick(setAntigravity, antigravity)}
-            onRestoreDefault={restoreAntigravityDefault}
-          >
-            <ValidationBadge v={antigravityValidation} provider="antigravity" />
-          </DirField>
-          <Separator />
+          <div className="space-y-4">
+            <DirField
+              label="Antigravity CLI 目录"
+              value={antigravity}
+              onChange={setAntigravity}
+              placeholder={"C:\\Users\\<me>\\.gemini\\antigravity-cli"}
+              onPick={() => pick(setAntigravity, antigravity)}
+              onRestoreDefault={restoreAntigravityDefault}
+            >
+              <ValidationBadge v={antigravityValidation} provider="antigravity" />
+            </DirField>
 
-          <DirField
-            label="Claude 目录"
-            value={claude}
-            onChange={setClaude}
-            placeholder={"C:\\Users\\<me>\\.claude"}
-            onPick={() => pick(setClaude, claude)}
-            onRestoreDefault={restoreClaudeDefault}
-          >
-            <ValidationBadge v={claudeValidation} provider="claude" />
-          </DirField>
+            <DirField
+              label="Antigravity 桌面端目录（可选）"
+              value={antigravityApp}
+              onChange={setAntigravityApp}
+              placeholder={"留空自动检测 ~/.gemini/antigravity"}
+              onPick={() => pick(setAntigravityApp, antigravityApp || antigravity)}
+              onRestoreDefault={antigravityApp ? restoreAntigravityAppDefault : undefined}
+            >
+              {antigravityApp.trim() ? (
+                <ValidationBadge v={antigravityAppValidation} provider="antigravity" />
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  留空时自动检测本机默认桌面端目录（<code>~/.gemini/antigravity</code>）。
+                </p>
+              )}
+            </DirField>
+          </div>
 
           <Separator />
 
@@ -451,7 +552,7 @@ export function SettingsSheet({ trigger }: Props) {
             onPick={() => pick(setBackup, backup)}
           >
             <p className="text-xs text-muted-foreground">
-              推荐放在 Codex 或 Claude 目录外，避免把备份目录再次纳入备份。
+              推荐放在各 Agent 数据目录之外，避免把备份目录再次纳入备份。
             </p>
           </DirField>
 

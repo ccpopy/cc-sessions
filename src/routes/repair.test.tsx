@@ -72,7 +72,7 @@ test("family metadata repair runs directly while session deletion can be cancell
   t.mock.method(api, "verifyFamilyIntegrity", async () => ({ items: [], all_ok: true }));
   await mount(t);
   await click("执行深度校验");
-  await click("清理 family 残留");
+  await click("清理分支组残留");
   noDialog();
   assert.equal(prune.mock.calls[1].arguments[0].prune_family, true);
   assert.equal(prune.mock.calls[1].arguments[0].dry_run, false);
@@ -164,4 +164,62 @@ test("Claude diagnostic responses from a previous directory cannot replace curre
   await act(async () => finishOld({ issues: [{ session_id: "old", proposed_title: "Outdated diagnostic title", project_dir: "old" }] }));
   assert.ok(document.body.textContent?.includes("Current diagnostic title"));
   assert.equal(document.body.textContent?.includes("Outdated diagnostic title"), false);
+});
+
+test("project config repair and dead-link metadata cleanups run directly without blocking dialogs", async (t) => {
+  const prune = t.mock.method(api, "pruneOrphanEntries", async (_input: Parameters<typeof api.pruneOrphanEntries>[0]) => pruneResult);
+  const repairCfg = t.mock.method(api, "repairProjectConfigs", async () => ({
+    scanned_projects: 1, config_files: 1, issue_count: 1, repaired_count: 1, dry_run: false, items: [], errors: [],
+  }));
+  const pruneClaude = t.mock.method(api, "pruneClaudeHistoryOrphans", async () => ({
+    removed_rows: 1, remaining_rows: 0, orphan_session_ids: ["orphan"],
+  }));
+  useSettings.setState({ settings: { codex_dir: "codex", claude_dir: "claude" } as Settings });
+  t.mock.method(api, "diagnoseCodexState", async () => ({
+    ...diagnostic,
+    orphan_in_index: ["idx-1"],
+    orphan_in_threads: ["th-1"],
+  }));
+  t.mock.method(api, "getProviderInfo", async () => ({ current: "new", is_explicit: true }));
+  t.mock.method(api, "diagnoseProjectConfigs", async () => ({
+    scanned_projects: 1,
+    config_files: 1,
+    issue_count: 1,
+    repairable_count: 1,
+    issues: [{
+      project_cwd: "/workspace/demo",
+      config_path: "/workspace/demo/.codex/config.toml",
+      session_count: 1,
+      session_ids: ["s1"],
+      current_min_wait_timeout_ms: 1000,
+      current_default_wait_timeout_ms: 500,
+      current_max_wait_timeout_ms: 5000,
+      suggested_default_wait_timeout_ms: 1000,
+      repairable: true,
+      message: "default timeout below min",
+    }],
+  }));
+  t.mock.method(api, "diagnoseClaudeHistoryOrphans", async () => ({ orphan_rows: 1, orphan_session_ids: ["orphan"] }));
+  t.mock.method(api, "diagnoseClaudeGuiVisibility", async () => ({ issues: [] }));
+  const root = createRoot(document.getElementById("root")!);
+  t.after(async () => { await act(async () => root.unmount()); });
+
+  await act(async () => root.render(<MemoryRouter><TooltipProvider><RepairRoute provider="codex" /></TooltipProvider></MemoryRouter>));
+  await click("清理索引残留");
+  noDialog();
+  assert.equal(prune.mock.calls[0].arguments[0].prune_index, true);
+  await click("清理数据库残留");
+  noDialog();
+  assert.equal(prune.mock.calls[1].arguments[0].prune_threads, true);
+  await click("检查项目配置");
+  await click("修复项目 config.toml");
+  noDialog();
+  assert.equal(repairCfg.mock.callCount(), 1);
+  assert.deepEqual(repairCfg.mock.calls[0].arguments, ["codex", false]);
+
+  await act(async () => root.render(<MemoryRouter><TooltipProvider><RepairRoute provider="claude" /></TooltipProvider></MemoryRouter>));
+  await click("清理 Claude history 残留");
+  noDialog();
+  assert.equal(pruneClaude.mock.callCount(), 1);
+  assert.deepEqual(pruneClaude.mock.calls[0].arguments, ["claude", false]);
 });
