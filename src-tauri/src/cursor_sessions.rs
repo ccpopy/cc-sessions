@@ -170,7 +170,8 @@ fn list_composer_sessions(cursor_dir: &Path) -> AppResult<Vec<SessionSummary>> {
     // 光有标题或项目路径还不够：实测 446 个"可渲染"的会话里有 137 个气泡数为 0，
     // 它们在界面上点开是一片空白。气泡数从 SQLite 侧用 json_array_length 批量取，
     // 446 个会话实测 26ms，不需要把索引 JSON 搬到 Rust 里解析。
-    let bubble_counts = bubble_counts(&connection, candidates.iter().map(|(id, ..)| id.as_str()))?;
+    let (bubble_counts, models) =
+        composer_list_stats(&connection, candidates.iter().map(|(id, ..)| id.as_str()))?;
     let mut sizes = SizeBudget::new(&connection);
 
     let mut sessions = Vec::new();
@@ -195,6 +196,7 @@ fn list_composer_sessions(cursor_dir: &Path) -> AppResult<Vec<SessionSummary>> {
             .or_else(|| header.get("lastUpdatedAt").and_then(Value::as_i64))
             .unwrap_or(created_ms)
             .max(created_ms);
+        let model = models.get(&id).cloned();
         sessions.push(SessionSummary {
             provider: PROVIDER.into(),
             id: id.clone(),
@@ -204,7 +206,7 @@ fn list_composer_sessions(cursor_dir: &Path) -> AppResult<Vec<SessionSummary>> {
             title: composer_title(&header, &subtitle, &id),
             // Cursor 不在会话头里存首条提问，`subtitle` 是它自己生成的一句话概述。
             first_user_message: subtitle,
-            model: None,
+            model,
             reasoning_effort: None,
             source: None,
             agent_nickname: None,
@@ -230,7 +232,7 @@ fn list_composer_sessions(cursor_dir: &Path) -> AppResult<Vec<SessionSummary>> {
     Ok(sessions)
 }
 
-/// 批量取每个会话的气泡数。
+/// 批量取每个会话的气泡数（含 Cursor 3.24+ 的 `composerConvHeaders:` / `composerConversationState:`）。
 ///
 /// `json_array_length` 在 SQLite 侧解析，比把几 MB 的索引 JSON 取回 Rust 再解析快得多。
 /// 分批是为了不撞上 SQLite 的绑定参数上限。
@@ -238,16 +240,26 @@ pub(crate) fn bubble_counts<'a>(
     connection: &Connection,
     ids: impl Iterator<Item = &'a str>,
 ) -> AppResult<HashMap<String, i64>> {
+    Ok(composer_list_stats(connection, ids)?.0)
+}
+
+fn composer_list_stats<'a>(
+    connection: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+) -> AppResult<(HashMap<String, i64>, HashMap<String, String>)> {
     /// SQLite 默认上限是 32766，取一个远小于它的批量。
     const CHUNK: usize = 400;
     let ids = ids.collect::<Vec<_>>();
-    let mut out = HashMap::with_capacity(ids.len());
+    let mut counts = HashMap::with_capacity(ids.len());
+    let mut models = HashMap::new();
     for chunk in ids.chunks(CHUNK) {
         let marks = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let mut statement = connection.prepare(&format!(
-            "SELECT key, json_array_length(value, '$.fullConversationHeadersOnly')
+            "SELECT key,
+                    json_array_length(value, '$.fullConversationHeadersOnly'),
+                    json_extract(value, '$.modelConfig.modelName')
              FROM cursorDiskKV WHERE key IN ({marks})"
         ))?;
         let keys = chunk
@@ -255,14 +267,194 @@ pub(crate) fn bubble_counts<'a>(
             .map(|id| format!("composerData:{id}"))
             .collect::<Vec<_>>();
         let rows = statement.query_map(rusqlite::params_from_iter(keys.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         for row in rows {
-            let (key, count) = row?;
+            let (key, count, model) = row?;
             if let Some(id) = key.strip_prefix("composerData:") {
-                out.insert(id.to_string(), count.unwrap_or(0));
+                counts.insert(id.to_string(), count.unwrap_or(0));
+                if let Some(name) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    models.insert(id.to_string(), name.to_string());
+                }
             }
         }
+    }
+
+    // Cursor 3.24+ 支持把会话头拆分到 `composerConvHeaders:<id>:*` 或将状态外置到
+    // `composerConversationState:<id>`。先做 O(1) 前缀存在性探测，老库零开销跳过。
+    let missing_or_empty: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| counts.get(*id).copied().unwrap_or(0) == 0)
+        .collect();
+    if !missing_or_empty.is_empty() {
+        if has_kv_prefix(connection, "composerConvHeaders:")? {
+            for &id in &missing_or_empty {
+                let extra = count_conv_header_entries(connection, id)?;
+                if extra > 0 {
+                    counts.insert(id.to_string(), extra);
+                }
+            }
+        }
+        let still_empty: Vec<&str> = missing_or_empty
+            .into_iter()
+            .filter(|id| counts.get(*id).copied().unwrap_or(0) == 0)
+            .collect();
+        if !still_empty.is_empty() && has_kv_prefix(connection, "composerConversationState:")? {
+            for chunk in still_empty.chunks(CHUNK) {
+                let marks = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut statement = connection.prepare(&format!(
+                    "SELECT key, octet_length(value) FROM cursorDiskKV WHERE key IN ({marks})"
+                ))?;
+                let keys = chunk
+                    .iter()
+                    .map(|id| format!("composerConversationState:{id}"))
+                    .collect::<Vec<_>>();
+                let rows = statement.query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+                })?;
+                for row in rows {
+                    let (key, bytes) = row?;
+                    if let Some(id) = key.strip_prefix("composerConversationState:") {
+                        if bytes.unwrap_or(0) > 0 {
+                            counts.insert(id.to_string(), 1);
+                        }
+                    }
+                }
+            }
+            // 也兼容带子键后缀的 `composerConversationState:<id>:*`。
+            for &id in &still_empty {
+                if counts.get(id).copied().unwrap_or(0) > 0 {
+                    continue;
+                }
+                let has_chunk: bool = connection.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM cursorDiskKV
+                        WHERE key >= ?1 AND key < ?2 AND octet_length(value) > 0
+                        LIMIT 1
+                    )",
+                    [
+                        format!("composerConversationState:{id}:"),
+                        format!("composerConversationState:{id};"),
+                    ],
+                    |row| row.get(0),
+                )?;
+                if has_chunk {
+                    counts.insert(id.to_string(), 1);
+                }
+            }
+        }
+    }
+
+    Ok((counts, models))
+}
+
+fn has_kv_prefix(connection: &Connection, prefix: &str) -> AppResult<bool> {
+    let mut end = prefix.to_string();
+    let last = end.pop().unwrap_or(':');
+    end.push((last as u8 + 1) as char);
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cursorDiskKV WHERE key >= ?1 AND key < ?2 LIMIT 1)",
+        [prefix, end.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+fn read_conv_header_rows(
+    connection: &Connection,
+    session: &str,
+) -> AppResult<Vec<(String, Vec<u8>)>> {
+    use rusqlite::types::Value as SqlValue;
+    let mut statement = connection.prepare(
+        "SELECT key, value FROM cursorDiskKV
+         WHERE key = ?1 OR (key >= ?2 AND key < ?3)",
+    )?;
+    let rows = statement.query_map(
+        [
+            format!("composerConvHeaders:{session}"),
+            format!("composerConvHeaders:{session}:"),
+            format!("composerConvHeaders:{session};"),
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, SqlValue>(1)?)),
+    )?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        let bytes = match value {
+            SqlValue::Text(text) => text.into_bytes(),
+            SqlValue::Blob(bytes) => bytes,
+            _ => continue,
+        };
+        if !bytes.is_empty() {
+            items.push((key, bytes));
+        }
+    }
+    items.sort_by(|(left, _), (right, _)| compare_chunk_keys(left, right));
+    Ok(items)
+}
+
+fn compare_chunk_keys(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_num = left
+        .rsplit_once(':')
+        .and_then(|(_, suffix)| suffix.parse::<u64>().ok());
+    let right_num = right
+        .rsplit_once(':')
+        .and_then(|(_, suffix)| suffix.parse::<u64>().ok());
+    match (left_num, right_num) {
+        (Some(a), Some(b)) => a.cmp(&b).then_with(|| left.cmp(right)),
+        _ => left.cmp(right),
+    }
+}
+
+fn parse_conv_header_chunk(raw: &[u8]) -> (Vec<BubbleRef>, bool) {
+    let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+        return (Vec::new(), !raw.is_empty());
+    };
+    let entries = match &value {
+        Value::Array(items) => Some(items.as_slice()),
+        Value::Object(map) => ["headers", "entries", "fullConversationHeadersOnly", "items"]
+            .into_iter()
+            .find_map(|key| map.get(key).and_then(Value::as_array).map(Vec::as_slice)),
+        _ => None,
+    };
+    match entries {
+        Some(items) => (items.iter().map(bubble_ref).collect(), false),
+        None => {
+            if value.get("bubbleId").and_then(Value::as_str).is_some() {
+                (vec![bubble_ref(&value)], false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+    }
+}
+
+fn count_conv_header_entries(connection: &Connection, session: &str) -> AppResult<i64> {
+    let rows = read_conv_header_rows(connection, session)?;
+    let mut total = 0i64;
+    for (_, raw) in rows {
+        let (refs, opaque_non_empty) = parse_conv_header_chunk(&raw);
+        if !refs.is_empty() {
+            total = total.saturating_add(refs.len() as i64);
+        } else if opaque_non_empty {
+            total = total.saturating_add(1);
+        }
+    }
+    Ok(total)
+}
+
+fn load_conv_headers_order(connection: &Connection, session: &str) -> AppResult<Vec<BubbleRef>> {
+    let rows = read_conv_header_rows(connection, session)?;
+    let mut out = Vec::new();
+    for (_, raw) in rows {
+        let (refs, _) = parse_conv_header_chunk(&raw);
+        out.extend(refs.into_iter().filter(|entry| !entry.id.is_empty()));
     }
     Ok(out)
 }
@@ -435,24 +627,44 @@ fn load_workspace_paths(cursor_dir: &Path) -> HashMap<String, String> {
     out
 }
 
-/// 把 `file:///a/b%20c` 还原成本地路径。只处理百分号转义，不引入 URL 依赖。
+/// 把 `file:///a/b%20c` 还原成本地路径：按 UTF-8 字节解码百分号转义，并去掉 Windows 盘符前多余的 `/`。
 fn file_uri_to_path(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
-    let mut out = String::with_capacity(rest.len());
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let bytes = rest.as_bytes();
+    let mut raw = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&rest[index + 1..index + 3], 16) {
-                out.push(byte as char);
-                index += 3;
-                continue;
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex_str, 16) {
+                    raw.push(byte);
+                    index += 3;
+                    continue;
+                }
             }
         }
-        out.push(bytes[index] as char);
+        raw.push(bytes[index]);
         index += 1;
     }
-    Some(out).filter(|path| !path.is_empty())
+    let decoded = String::from_utf8(raw)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    let normalized = strip_windows_uri_leading_slash(&decoded);
+    Some(normalized).filter(|path| !path.is_empty())
+}
+
+fn strip_windows_uri_leading_slash(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\'))
+    {
+        path[1..].to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -608,16 +820,30 @@ fn session_index(
         }
     }
 
-    let data = composer_data(connection, session)?;
-    let order = data
-        .get("fullConversationHeadersOnly")
+    let data = match composer_data(connection, session) {
+        Ok(data) => Some(data),
+        Err(AppError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let mut order = data
+        .as_ref()
+        .and_then(|value| value.get("fullConversationHeadersOnly"))
         .and_then(Value::as_array)
         .map(|entries| entries.iter().map(bubble_ref).collect::<Vec<_>>())
         .unwrap_or_default();
+    if order.is_empty() {
+        order = load_conv_headers_order(connection, session)?;
+    }
+    if data.is_none() && order.is_empty() {
+        return Err(AppError::NotFound(format!("Cursor 会话不存在: {session}")));
+    }
     let index = Arc::new(SessionIndex {
         order,
-        model: session_model(&data),
-        schema_version: data.get("_v").and_then(Value::as_i64),
+        model: data.as_ref().and_then(session_model),
+        schema_version: data
+            .as_ref()
+            .and_then(|value| value.get("_v"))
+            .and_then(Value::as_i64),
     });
 
     let mut cache = index_cache()
@@ -652,7 +878,19 @@ fn index_fingerprint(connection: &Connection, session: &str) -> AppResult<IndexF
         .optional()?
         .flatten()
         .unwrap_or(0);
-    Ok((updated, bytes))
+    let conv_header_bytes = connection
+        .query_row(
+            "SELECT COALESCE(SUM(octet_length(value)), 0) FROM cursorDiskKV
+             WHERE key = ?1 OR (key >= ?2 AND key < ?3)",
+            [
+                format!("composerConvHeaders:{session}"),
+                format!("composerConvHeaders:{session}:"),
+                format!("composerConvHeaders:{session};"),
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    Ok((updated, bytes.saturating_add(conv_header_bytes)))
 }
 
 fn bubble_ref(entry: &Value) -> BubbleRef {
@@ -1531,5 +1769,119 @@ mod tests {
             "<user_info>OS</user_info>\n<user_query>真的提问</user_query>"
         ));
         assert!(!is_injected_context("普通提问"));
+    }
+
+    #[test]
+    fn file_uri_to_path_decodes_windows_drive_and_utf8_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///f%3A/project/%E4%B8%AD%E6%96%87%20%E9%A1%B9%E7%9B%AE")
+                .as_deref(),
+            Some("f:/project/中文 项目")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/Alice/repo").as_deref(),
+            Some("C:/Users/Alice/repo")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///tmp/from%20storage").as_deref(),
+            Some("/tmp/from storage")
+        );
+    }
+
+    #[test]
+    fn list_and_preview_support_composer_conv_headers_state_and_model_name() -> AppResult<()> {
+        let fixture = fixture("cursor-324")?;
+        let connection = connect(&fixture)?;
+
+        insert_header(
+            &connection,
+            "with-model",
+            0,
+            0,
+            json!({ "name": "带模型会话" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerData:with-model",
+            json!({
+                "modelConfig": { "modelName": "claude-4-sonnet" },
+                "fullConversationHeadersOnly": [{"bubbleId": "b1", "type": 1}]
+            }),
+        )?;
+        insert_kv(
+            &connection,
+            "bubbleId:with-model:b1",
+            json!({"type": 1, "text": "hello"}),
+        )?;
+
+        insert_header(
+            &connection,
+            "chunked",
+            0,
+            0,
+            json!({ "name": "分块头会话" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerData:chunked",
+            json!({ "fullConversationHeadersOnly": [] }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConvHeaders:chunked:0",
+            json!([{"bubbleId": "b1", "type": 1}]),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConvHeaders:chunked:1",
+            json!({"headers": [{"bubbleId": "b2", "type": 2}]}),
+        )?;
+        insert_kv(
+            &connection,
+            "bubbleId:chunked:b1",
+            json!({"type": 1, "text": "分块提问"}),
+        )?;
+        insert_kv(
+            &connection,
+            "bubbleId:chunked:b2",
+            json!({"type": 2, "text": "分块回答"}),
+        )?;
+
+        insert_header(
+            &connection,
+            "state-only",
+            0,
+            0,
+            json!({ "name": "仅侧车状态" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerData:state-only",
+            json!({ "fullConversationHeadersOnly": [] }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConversationState:state-only",
+            json!({"conversationState": "~AAAA"}),
+        )?;
+        drop(connection);
+
+        let sessions = list_sessions(&fixture.root, &fixture.root.join("agent"))?;
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(
+            validate_data_dir(&fixture.root, &fixture.root.join("agent"))?,
+            3
+        );
+        let with_model = sessions.iter().find(|s| s.id == "with-model").unwrap();
+        assert_eq!(with_model.model.as_deref(), Some("claude-4-sonnet"));
+
+        let locator = encode_composer_locator(&state_db_path(&fixture.root), "chunked")?;
+        let events = load_preview_events_from_locator(&locator)?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].role, "user");
+        assert_eq!(events[0].text_summary, "分块提问");
+        assert_eq!(events[1].role, "assistant");
+        assert_eq!(events[1].text_summary, "分块回答");
+        Ok(())
     }
 }

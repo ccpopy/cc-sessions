@@ -138,6 +138,7 @@ fn build_fork(
         if recorded_session_id.is_none() {
             recorded_session_id = entry
                 .get("sessionId")
+                .or_else(|| entry.get("session_id"))
                 .and_then(Value::as_str)
                 .map(String::from);
         }
@@ -179,7 +180,11 @@ fn build_fork(
             }
         }
         if kind == "content-replacement"
-            && entry.get("sessionId").and_then(Value::as_str) == Some(session_id)
+            && entry
+                .get("sessionId")
+                .or_else(|| entry.get("session_id"))
+                .and_then(Value::as_str)
+                == Some(session_id)
         {
             if let Some(items) = entry.get("replacements").and_then(Value::as_array) {
                 replacements.extend(items.iter().cloned());
@@ -259,6 +264,17 @@ fn build_fork(
         forked["parentUuid"] = json!(parent_uuid);
         forked["logicalParentUuid"] = json!(logical_parent);
         forked["sessionId"] = json!(new_id);
+        if forked.get("session_id").is_some() {
+            forked["session_id"] = json!(new_id);
+        }
+        if let Some(attachment) = forked.get_mut("attachment").and_then(Value::as_object_mut) {
+            if attachment.get("session_id").and_then(Value::as_str) == Some(session_id) {
+                attachment.insert("session_id".into(), json!(new_id));
+            }
+            if attachment.get("sessionId").and_then(Value::as_str) == Some(session_id) {
+                attachment.insert("sessionId".into(), json!(new_id));
+            }
+        }
         forked["isSidechain"] = json!(false);
         forked["forkedFrom"] = json!({ "sessionId": session_id, "messageUuid": uuid });
         if entries.len() + 1 == writable_count || original.get("timestamp").is_none() {
@@ -634,6 +650,30 @@ mod tests {
             None
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remaps_snake_case_session_id_on_attachment_rows() -> AppResult<()> {
+        let mut entries = source_entries();
+        entries[7]["session_id"] = json!(SOURCE_ID);
+        entries[7]["attachment"] = json!({
+            "type": "hook_context",
+            "session_id": SOURCE_ID,
+            "filename": "example.txt"
+        });
+        let content = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let result = build_fork(&content, SOURCE_ID, None)?;
+        let attachment = forked_from(&result.entries, "77777777-7777-4777-8777-777777777777");
+        assert_eq!(attachment["sessionId"], result.new_id);
+        assert_eq!(attachment["session_id"], result.new_id);
+        assert_eq!(attachment["attachment"]["session_id"], result.new_id);
+        assert_eq!(attachment["attachment"]["filename"], "example.txt");
         Ok(())
     }
 }

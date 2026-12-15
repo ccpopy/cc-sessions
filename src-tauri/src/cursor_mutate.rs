@@ -47,7 +47,7 @@ const TITLE_MAX_CHARS: usize = 120;
 /// 键形状有两种，`composerData:<id>` / `composerVirtualRowHeights:<id>` 是精确键，
 /// 其余是 `<空间>:<id>:<子 id>`。两种都按 `= ns:id` 或 `ns:id:` 前缀段匹配，
 /// 冒号边界保证不会串到别的会话（`bubbleId:task-x:` 不会命中 `bubbleId:x:`）。
-const SESSION_NAMESPACES: [&str; 8] = [
+const SESSION_NAMESPACES: [&str; 11] = [
     "bubbleId",
     "composerData",
     "checkpointId",
@@ -56,6 +56,9 @@ const SESSION_NAMESPACES: [&str; 8] = [
     "ofsContent",
     "messageRequestContext",
     "composerVirtualRowHeights",
+    "composerConvHeaders",
+    "composerConversationState",
+    "composerRootWriterDiagnostic",
 ];
 
 /// 落在会话键空间里、但其实是全局键的例外。
@@ -100,6 +103,7 @@ pub fn set_archived(dirs: &ProviderDirs, id: &str, archived: bool) -> AppResult<
                 return Err(AppError::NotFound(format!("Cursor 会话不存在: {id}")));
             }
             transaction.commit()?;
+            sync_conversation_search_db(&db, ConversationSearchSync::SetArchived { id, archived })?;
             Ok(())
         }
         // cursor-agent 没有归档这个概念，与其伪造一个本地标记，不如直说。
@@ -148,6 +152,7 @@ pub fn rename_session(dirs: &ProviderDirs, id: &str, title: &str) -> AppResult<u
                 )?;
             }
             transaction.commit()?;
+            sync_conversation_search_db(&db, ConversationSearchSync::Rename { id, title })?;
             Ok(changed as u32)
         }
         Target::Agent { dir } => {
@@ -195,6 +200,7 @@ fn delete_composer_session(db: &Path, id: &str) -> AppResult<DeleteResult> {
     if header_rows == 0 && removed == 0 {
         return Err(AppError::NotFound(format!("Cursor 会话不存在: {id}")));
     }
+    sync_conversation_search_db(db, ConversationSearchSync::Delete(&targets))?;
     Ok(delete_result(
         id,
         Some(db.to_string_lossy().into_owned()),
@@ -565,6 +571,120 @@ fn open_writable(path: &Path) -> AppResult<Connection> {
     Connection::open(path).map_err(Into::into)
 }
 
+enum ConversationSearchSync<'a> {
+    Delete(&'a [String]),
+    Rename { id: &'a str, title: &'a str },
+    SetArchived { id: &'a str, archived: bool },
+}
+
+/// 若与 `state.vscdb` 同目录存在 Cursor 3.24+ 的 `conversation-search.db`，同步清理或更新其索引。
+/// 文件不存在或表结构不匹配时静默跳过，绝不影响主库写入。
+fn sync_conversation_search_db(
+    state_db: &Path,
+    action: ConversationSearchSync<'_>,
+) -> AppResult<()> {
+    let Some(search_db) = state_db
+        .parent()
+        .map(|dir| dir.join("conversation-search.db"))
+    else {
+        return Ok(());
+    };
+    if !search_db.is_file() {
+        return Ok(());
+    }
+    let mut connection = Connection::open(&search_db)?;
+    let transaction = connection.transaction()?;
+    let has_conversations = cursor_sessions::table_exists(&transaction, "conversations")?;
+    let has_fts = cursor_sessions::table_exists(&transaction, "conversation_fts")?;
+    let has_candidates =
+        cursor_sessions::table_exists(&transaction, "conversation_search_candidates")?;
+
+    match action {
+        ConversationSearchSync::Delete(ids) => {
+            let conv_has_id =
+                has_conversations && table_has_column(&transaction, "conversations", "id")?;
+            let conv_has_fts_rowid =
+                conv_has_id && table_has_column(&transaction, "conversations", "fts_rowid")?;
+            let cand_has_id = has_candidates
+                && table_has_column(&transaction, "conversation_search_candidates", "id")?;
+            for id in ids {
+                if conv_has_id {
+                    if has_fts && conv_has_fts_rowid {
+                        let rowids = collect_fts_rowids(&transaction, id)?;
+                        for rowid in rowids {
+                            let _ = transaction
+                                .execute("DELETE FROM conversation_fts WHERE rowid = ?1", [rowid]);
+                        }
+                    }
+                    transaction.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+                }
+                if cand_has_id {
+                    transaction.execute(
+                        "DELETE FROM conversation_search_candidates WHERE id = ?1",
+                        [id],
+                    )?;
+                }
+            }
+        }
+        ConversationSearchSync::Rename { id, title } => {
+            if has_conversations
+                && table_has_column(&transaction, "conversations", "id")?
+                && table_has_column(&transaction, "conversations", "title")?
+            {
+                if has_fts && table_has_column(&transaction, "conversations", "fts_rowid")? {
+                    let rowids = collect_fts_rowids(&transaction, id)?;
+                    for rowid in rowids {
+                        let _ = transaction.execute(
+                            "UPDATE conversation_fts SET title = ?1 WHERE rowid = ?2",
+                            params![title, rowid],
+                        );
+                    }
+                }
+                transaction.execute(
+                    "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                    params![title, id],
+                )?;
+            }
+        }
+        ConversationSearchSync::SetArchived { id, archived } => {
+            if has_conversations
+                && table_has_column(&transaction, "conversations", "id")?
+                && table_has_column(&transaction, "conversations", "is_archived")?
+            {
+                transaction.execute(
+                    "UPDATE conversations SET is_archived = ?1 WHERE id = ?2",
+                    params![i64::from(archived), id],
+                )?;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn collect_fts_rowids(connection: &Connection, id: &str) -> AppResult<Vec<i64>> {
+    let mut statement = connection.prepare("SELECT fts_rowid FROM conversations WHERE id = ?1")?;
+    let rows = statement.query_map([id], |row| row.get::<_, Option<i64>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(rowid) = row? {
+            out.push(rowid);
+        }
+    }
+    Ok(out)
+}
+
+fn table_has_column(connection: &Connection, table: &str, column: &str) -> AppResult<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // ---------------------------------------------------------------------------
 // 残留清理
 // ---------------------------------------------------------------------------
@@ -884,6 +1004,14 @@ pub fn prune_residue(
         }
     }
     transaction.commit()?;
+
+    let mut search_delete_ids = sessions_to_drop.clone();
+    search_delete_ids.extend(orphans.sessions.iter().cloned());
+    search_delete_ids.sort();
+    search_delete_ids.dedup();
+    if !search_delete_ids.is_empty() {
+        sync_conversation_search_db(&db, ConversationSearchSync::Delete(&search_delete_ids))?;
+    }
 
     report.removed_kv_rows = removed_kv;
     report.freed_bytes = freed;
@@ -2230,5 +2358,200 @@ mod tests {
         assert!(is_windows_cursor_process("Cursor.exe"));
         assert!(is_windows_cursor_process("cursor.exe"));
         assert!(!is_windows_cursor_process("cursor-agent.exe"));
+    }
+
+    #[test]
+    fn new_324_namespaces_protect_active_sessions_and_clean_orphans() -> AppResult<()> {
+        let fixture = fixture("cursor-324-namespaces")?;
+        let connection = connect(&fixture)?;
+
+        insert_header(
+            &connection,
+            "conv-hdr",
+            0,
+            0,
+            json!({ "name": "分块头会话" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerData:conv-hdr",
+            json!({ "fullConversationHeadersOnly": [] }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConvHeaders:conv-hdr:0",
+            json!([{ "bubbleId": "b1", "type": 1 }]),
+        )?;
+
+        insert_header(
+            &connection,
+            "conv-state",
+            0,
+            0,
+            json!({ "name": "外置状态会话" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerData:conv-state",
+            json!({ "fullConversationHeadersOnly": [] }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConversationState:conv-state",
+            json!({ "conversationState": "~AAAA" }),
+        )?;
+
+        // 无会话头的 3 个新命名空间孤儿记录应被检出并清理
+        insert_kv(
+            &connection,
+            "composerConvHeaders:ghost:0",
+            json!([{ "bubbleId": "gb1", "type": 1 }]),
+        )?;
+        insert_kv(
+            &connection,
+            "composerConversationState:ghost",
+            json!({ "conversationState": "~BBBB" }),
+        )?;
+        insert_kv(
+            &connection,
+            "composerRootWriterDiagnostic:ghost",
+            json!({ "lastError": "none" }),
+        )?;
+        drop(connection);
+
+        let report = diagnose_residue(&fixture.dirs)?;
+        let empty = report
+            .groups
+            .iter()
+            .find(|g| g.kind == RESIDUE_EMPTY_SESSIONS)
+            .unwrap();
+        assert_eq!(
+            empty.sessions, 0,
+            "使用 composerConvHeaders / composerConversationState 的会话绝不能被判为空会话"
+        );
+        let orphan = report
+            .groups
+            .iter()
+            .find(|g| g.kind == RESIDUE_ORPHAN_RECORDS)
+            .unwrap();
+        assert!(orphan.samples.iter().any(|sample| sample.id == "ghost"));
+
+        let _probe = CursorRunningProbe::not_running();
+        prune_residue(
+            &fixture.dirs,
+            &[
+                RESIDUE_EMPTY_SESSIONS.to_string(),
+                RESIDUE_ORPHAN_RECORDS.to_string(),
+            ],
+            false,
+        )?;
+
+        let connection = connect(&fixture)?;
+        for kept in ["s1", "conv-hdr", "conv-state"] {
+            let exists: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM composerHeaders WHERE composerId = ?1",
+                [kept],
+                |row| row.get(0),
+            )?;
+            assert_eq!(exists, 1, "{kept} 必须保留");
+        }
+        for gone in [
+            "composerConvHeaders:ghost:0",
+            "composerConversationState:ghost",
+            "composerRootWriterDiagnostic:ghost",
+        ] {
+            let exists: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM cursorDiskKV WHERE key = ?1",
+                [gone],
+                |row| row.get(0),
+            )?;
+            assert_eq!(exists, 0, "{gone} 孤儿键应被清理");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mutations_sync_sibling_conversation_search_db_when_present() -> AppResult<()> {
+        let fixture = fixture("search-db-sync")?;
+        let search_db = fixture
+            .root
+            .join("globalStorage")
+            .join("conversation-search.db");
+        let search_conn = Connection::open(&search_db)?;
+        search_conn.execute_batch(
+            "CREATE TABLE conversations (fts_rowid INTEGER, source TEXT, scope TEXT, id TEXT PRIMARY KEY, title TEXT, branches TEXT, updated_at INTEGER, is_archived INTEGER);
+             CREATE VIRTUAL TABLE conversation_fts USING fts5(title, body, branches);
+             CREATE TABLE conversation_search_candidates (id TEXT PRIMARY KEY, updated_at INTEGER);",
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversation_fts (rowid, title, body, branches) VALUES (10, '原名', 'body s1', 'main')",
+            [],
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversations VALUES (10, 'composer', 'global', 's1', '原名', 'main', 2000, 0)",
+            [],
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversation_search_candidates VALUES ('s1', 2000)",
+            [],
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversation_fts (rowid, title, body, branches) VALUES (20, '其他会话', 'body other', 'main')",
+            [],
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversations VALUES (20, 'composer', 'global', 'other', '其他会话', 'main', 3000, 0)",
+            [],
+        )?;
+        search_conn.execute(
+            "INSERT INTO conversation_search_candidates VALUES ('other', 3000)",
+            [],
+        )?;
+        drop(search_conn);
+
+        let _probe = CursorRunningProbe::not_running();
+        rename_session(&fixture.dirs, "s1", "新标题")?;
+        set_archived(&fixture.dirs, "s1", true)?;
+
+        let search_conn = Connection::open(&search_db)?;
+        let (title, archived): (String, i64) = search_conn.query_row(
+            "SELECT title, is_archived FROM conversations WHERE id = 's1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(title, "新标题");
+        assert_eq!(archived, 1);
+        let fts_title: String = search_conn.query_row(
+            "SELECT title FROM conversation_fts WHERE rowid = 10",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(fts_title, "新标题");
+        drop(search_conn);
+
+        delete_session(&fixture.dirs, "s1")?;
+        let search_conn = Connection::open(&search_db)?;
+        let conv_left: i64 = search_conn.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE id = 's1'",
+            [],
+            |row| row.get(0),
+        )?;
+        let fts_left: i64 = search_conn.query_row(
+            "SELECT COUNT(*) FROM conversation_fts WHERE rowid = 10",
+            [],
+            |row| row.get(0),
+        )?;
+        let cand_left: i64 = search_conn.query_row(
+            "SELECT COUNT(*) FROM conversation_search_candidates WHERE id = 's1'",
+            [],
+            |row| row.get(0),
+        )?;
+        let other_kept: i64 = search_conn.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE id = 'other'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!((conv_left, fts_left, cand_left, other_kept), (0, 0, 0, 1));
+        Ok(())
     }
 }

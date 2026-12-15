@@ -294,6 +294,44 @@ fn push_message_events(events: &mut Vec<PreviewEvent>, blob_id: &str, message: &
                     texts.push(text_block(text));
                 }
             }
+            "reasoning" => {
+                let reasoning = block
+                    .get("text")
+                    .or_else(|| block.get("reasoning"))
+                    .or_else(|| block.get("thinking"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !reasoning.is_empty() {
+                    flush_texts(events, role, &mut texts, &origin);
+                    push(
+                        events,
+                        message_raw(
+                            "assistant",
+                            json!([{ "type": "thinking", "thinking": reasoning }]),
+                            &origin,
+                        ),
+                    );
+                }
+            }
+            "redacted-reasoning" => {
+                flush_texts(events, role, &mut texts, &origin);
+                let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+                push(
+                    events,
+                    message_raw(
+                        "assistant",
+                        json!([{ "type": "redacted_thinking", "data": data }]),
+                        &origin,
+                    ),
+                );
+            }
+            "image" => {
+                texts.push(image_block(block));
+            }
+            "file" => {
+                texts.push(file_block(block));
+            }
             "tool-call" => {
                 // 工具调用单独成事件，与 Ⓐ 侧和 Claude 侧的时间线粒度保持一致。
                 // 先把此前攒下的正文冲出去，否则同一条消息里 text 会排到工具后面。
@@ -352,6 +390,82 @@ fn push(events: &mut Vec<PreviewEvent>, raw: Value) {
 
 fn text_block(text: &str) -> Value {
     json!({ "type": "text", "text": crate::cursor_sessions::unwrap_user_query(text) })
+}
+
+fn image_block(block: &Value) -> Value {
+    if let Some(source) = block.get("source").filter(|value| value.is_object()) {
+        return json!({ "type": "image", "source": source });
+    }
+    let mime = block
+        .get("mimeType")
+        .or_else(|| block.get("mediaType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("image/png");
+    let raw = block
+        .get("image")
+        .or_else(|| block.get("data"))
+        .or_else(|| block.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(rest) = raw.strip_prefix("data:") {
+        if let Some((media_type, data)) = rest.split_once(";base64,") {
+            let media_type = media_type.trim();
+            return json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": if media_type.is_empty() { mime } else { media_type },
+                    "data": data,
+                },
+            });
+        }
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("file://") {
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": raw,
+            },
+        });
+    }
+    if !raw.is_empty() {
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": raw,
+            },
+        });
+    }
+    json!({ "type": "text", "text": "[Image]" })
+}
+
+fn file_block(block: &Value) -> Value {
+    let name = block
+        .get("filename")
+        .or_else(|| block.get("name"))
+        .or_else(|| block.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mime = block
+        .get("mediaType")
+        .or_else(|| block.get("mimeType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let label = match (name, mime) {
+        (Some(name), Some(mime)) => format!("[File: {name} ({mime})]"),
+        (Some(name), None) => format!("[File: {name}]"),
+        (None, Some(mime)) => format!("[File: {mime}]"),
+        (None, None) => "[File]".to_string(),
+    };
+    json!({ "type": "text", "text": label })
 }
 
 /// cursor-agent 不给每条消息记时间戳，`timestamp` 留空表示"未知"而不是编一个。
@@ -739,6 +853,59 @@ mod tests {
         fs::create_dir_all(&root)?;
         assert!(list_sessions(&root)?.is_empty());
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_preview_events_preserves_reasoning_redacted_image_and_file_blocks() -> AppResult<()> {
+        let dir = temp_root("rich-blocks").join("agent-rich");
+        write_store(
+            &dir,
+            &[
+                json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请看截图和附件"},
+                        {"type": "image", "image": "data:image/png;base64,iVBORw0KGgo="},
+                        {"type": "file", "filename": "spec.pdf", "mimeType": "application/pdf"}
+                    ]
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "先分析截图中的报错"},
+                        {"type": "redacted-reasoning", "data": "opaque-token"},
+                        {"type": "text", "text": "这是最终结论"}
+                    ]
+                }),
+            ],
+        )?;
+
+        let events = load_preview_events(&dir)?;
+        fs::remove_dir_all(dir.parent().unwrap())?;
+
+        let roles = events.iter().map(|e| e.role.as_str()).collect::<Vec<_>>();
+        assert_eq!(roles, vec!["user", "reasoning", "reasoning", "assistant"]);
+
+        let user_content = events[0].raw["message"]["content"]
+            .as_array()
+            .expect("user content array");
+        assert_eq!(user_content.len(), 3);
+        assert_eq!(user_content[1]["type"], "image");
+        assert_eq!(user_content[1]["source"]["type"], "base64");
+        assert_eq!(user_content[1]["source"]["media_type"], "image/png");
+        assert_eq!(
+            user_content[2]["text"],
+            "[File: spec.pdf (application/pdf)]"
+        );
+        assert!(events[0].text_summary.contains("[Image]"));
+        assert!(events[0]
+            .text_summary
+            .contains("[File: spec.pdf (application/pdf)]"));
+
+        assert_eq!(events[1].text_summary, "先分析截图中的报错");
+        assert_eq!(events[2].text_summary, "(加密推理)");
+        assert_eq!(events[3].text_summary, "这是最终结论");
         Ok(())
     }
 }

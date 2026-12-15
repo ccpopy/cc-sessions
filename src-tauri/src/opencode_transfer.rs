@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -59,6 +60,8 @@ pub struct OpenCodeSessionSnapshot {
     pub source_project_id: String,
     pub source_updated_at: i64,
     pub tables: Vec<OpenCodeTableSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_diff: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +78,13 @@ struct ColumnInfo {
     name: String,
     not_null: bool,
     default_value: Option<String>,
-    primary_key: bool,
+    pk_order: i64,
+}
+
+impl ColumnInfo {
+    fn is_primary_key(&self) -> bool {
+        self.pk_order > 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +111,7 @@ pub fn export_snapshot(data_dir: &Path, session_id: &str) -> AppResult<OpenCodeS
     let source_cwd = table_text(session, row, "directory").unwrap_or_default();
     let source_project_id = table_text(session, row, "project_id").unwrap_or_default();
     let source_updated_at = table_integer(session, row, "time_updated").unwrap_or_default();
+    let session_diff = read_session_diff(data_dir, session_id)?;
     let snapshot = OpenCodeSessionSnapshot {
         version: SNAPSHOT_VERSION,
         exported_at: chrono::Utc::now().to_rfc3339(),
@@ -110,6 +120,7 @@ pub fn export_snapshot(data_dir: &Path, session_id: &str) -> AppResult<OpenCodeS
         source_project_id,
         source_updated_at,
         tables,
+        session_diff,
     };
     validate_snapshot(&snapshot)?;
     transaction.commit()?;
@@ -213,6 +224,9 @@ pub fn import_snapshot(
         &target.project_id,
     )?;
     transaction.commit()?;
+    if let Some(diff_content) = snapshot.session_diff.as_deref() {
+        write_session_diff(data_dir, &snapshot.session_id, diff_content)?;
+    }
 
     Ok(SnapshotImportOutcome {
         written: true,
@@ -321,13 +335,22 @@ fn session_owned_tables(
     let names = table_names(connection)?;
     let mut filters = Vec::new();
     let mut message_ids = Vec::new();
-    if names.iter().any(|name| name == "message") {
-        let message_columns = table_columns(connection, "message")?;
-        if message_columns
-            .iter()
-            .any(|column| column.name == "session_id")
-        {
-            message_ids = query_text_column(connection, "message", "id", "session_id", session_id)?;
+    for msg_table in ["message", "session_message"] {
+        if names.iter().any(|name| name == msg_table) {
+            let message_columns = table_columns(connection, msg_table)?;
+            if message_columns
+                .iter()
+                .any(|column| column.name == "session_id")
+                && message_columns.iter().any(|column| column.name == "id")
+            {
+                message_ids.extend(query_text_column(
+                    connection,
+                    msg_table,
+                    "id",
+                    "session_id",
+                    session_id,
+                )?);
+            }
         }
     }
 
@@ -488,13 +511,15 @@ fn insert_snapshot_rows(
             .filter(|column| {
                 column.not_null
                     && column.default_value.is_none()
-                    && !column.primary_key
+                    && !column.is_primary_key()
                     && !selected_names.contains(column.name.as_str())
             })
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
         if !missing_required.is_empty() {
-            if table.name == SESSION_TABLE || matches!(table.name.as_str(), "message" | "part") {
+            if table.name == SESSION_TABLE
+                || matches!(table.name.as_str(), "message" | "part" | "session_message")
+            {
                 return Err(AppError::Other(format!(
                     "OpenCode 目标表 {} 有快照无法提供的必填列: {}",
                     table.name,
@@ -504,6 +529,8 @@ fn insert_snapshot_rows(
             continue;
         }
 
+        let conflict_columns =
+            conflict_target_columns(transaction, &table.name, &target_columns, &selected)?;
         for row in &table.rows {
             let mut values = selected
                 .iter()
@@ -522,16 +549,71 @@ fn insert_snapshot_rows(
                     };
                 }
             }
-            insert_row(transaction, &table.name, &selected, &values)?;
+            insert_row(
+                transaction,
+                &table.name,
+                &selected,
+                &conflict_columns,
+                &values,
+            )?;
         }
     }
     Ok(())
+}
+
+fn conflict_target_columns(
+    transaction: &rusqlite::Transaction<'_>,
+    table: &str,
+    target_columns: &[ColumnInfo],
+    selected: &[(usize, &String)],
+) -> AppResult<Vec<String>> {
+    let selected_names: HashSet<&str> = selected.iter().map(|(_, name)| name.as_str()).collect();
+    let mut pk_cols: Vec<&ColumnInfo> = target_columns
+        .iter()
+        .filter(|col| col.is_primary_key())
+        .collect();
+    pk_cols.sort_by_key(|col| col.pk_order);
+    if !pk_cols.is_empty()
+        && pk_cols
+            .iter()
+            .all(|col| selected_names.contains(col.name.as_str()))
+    {
+        return Ok(pk_cols.into_iter().map(|col| col.name.clone()).collect());
+    }
+
+    // 表无显式 PRIMARY KEY 时，退而查找全部列均已选中的首个 UNIQUE 索引（如 session_message(session_id, seq)）。
+    let mut index_stmt =
+        transaction.prepare(&format!("PRAGMA index_list({})", quote_ident(table)?))?;
+    let unique_indexes = index_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(index_stmt);
+    for (index_name, is_unique) in unique_indexes {
+        if !is_unique {
+            continue;
+        }
+        let Ok(quoted_index) = quote_ident(&index_name) else {
+            continue;
+        };
+        let mut info_stmt = transaction.prepare(&format!("PRAGMA index_info({quoted_index})"))?;
+        let cols = info_stmt
+            .query_map([], |row| row.get::<_, Option<String>>(2))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let cols: Vec<String> = cols.into_iter().flatten().collect();
+        if !cols.is_empty() && cols.iter().all(|col| selected_names.contains(col.as_str())) {
+            return Ok(cols);
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn insert_row(
     transaction: &rusqlite::Transaction<'_>,
     table: &str,
     selected: &[(usize, &String)],
+    conflict_columns: &[String],
     values: &[SqliteValue],
 ) -> AppResult<()> {
     let columns = selected
@@ -542,31 +624,25 @@ fn insert_row(
         .map(|index| format!("?{index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let conflict_column = if selected.iter().any(|(_, name)| name.as_str() == "id") {
-        Some("id")
-    } else if table == "event_sequence"
-        && selected
+    let conflict = if !conflict_columns.is_empty() {
+        let conflict_set: HashSet<&str> = conflict_columns.iter().map(String::as_str).collect();
+        let quoted_conflict = conflict_columns
             .iter()
-            .any(|(_, name)| name.as_str() == "aggregate_id")
-    {
-        Some("aggregate_id")
-    } else {
-        None
-    };
-    let conflict = if let Some(column) = conflict_column {
+            .map(|name| quote_ident(name))
+            .collect::<AppResult<Vec<_>>>()?
+            .join(", ");
         let updates = selected
             .iter()
-            .filter(|(_, name)| name.as_str() != column)
+            .filter(|(_, name)| !conflict_set.contains(name.as_str()))
             .map(|(_, name)| {
                 quote_ident(name).map(|quoted| format!("{quoted} = excluded.{quoted}"))
             })
             .collect::<AppResult<Vec<_>>>()?;
         if updates.is_empty() {
-            format!(" ON CONFLICT({}) DO NOTHING", quote_ident(column)?)
+            format!(" ON CONFLICT({quoted_conflict}) DO NOTHING")
         } else {
             format!(
-                " ON CONFLICT({}) DO UPDATE SET {}",
-                quote_ident(column)?,
+                " ON CONFLICT({quoted_conflict}) DO UPDATE SET {}",
                 updates.join(", ")
             )
         }
@@ -1004,10 +1080,71 @@ fn table_columns(connection: &Connection, table: &str) -> AppResult<Vec<ColumnIn
             name: row.get(1)?,
             not_null: row.get::<_, i64>(3)? != 0,
             default_value: row.get(4)?,
-            primary_key: row.get::<_, i64>(5)? != 0,
+            pk_order: row.get::<_, i64>(5)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn session_diff_file_path(data_dir: &Path, session_id: &str) -> AppResult<PathBuf> {
+    let file_name = format!("{session_id}.json");
+    let candidate = Path::new(&file_name);
+    if session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains(':')
+        || candidate.components().count() != 1
+        || !matches!(candidate.components().next(), Some(Component::Normal(_)))
+    {
+        return Err(AppError::Path(format!(
+            "OpenCode session_diff 文件名不合法: {session_id}"
+        )));
+    }
+    Ok(data_dir
+        .join("storage")
+        .join("session_diff")
+        .join(file_name))
+}
+
+fn read_session_diff(data_dir: &Path, session_id: &str) -> AppResult<Option<String>> {
+    let diff_dir = data_dir.join("storage").join("session_diff");
+    let Ok(dir_meta) = fs::symlink_metadata(&diff_dir) else {
+        return Ok(None);
+    };
+    if !dir_meta.is_dir() || crate::path_safety::metadata_is_link_or_reparse(&dir_meta) {
+        return Ok(None);
+    }
+    let path = session_diff_file_path(data_dir, session_id)?;
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || crate::path_safety::metadata_is_link_or_reparse(&meta) {
+        return Ok(None);
+    }
+    crate::path_safety::validate_descendant(
+        &diff_dir,
+        &path,
+        crate::path_safety::EntryKind::File,
+        false,
+        "OpenCode session_diff 文件",
+    )?;
+    Ok(Some(fs::read_to_string(&path)?))
+}
+
+fn write_session_diff(data_dir: &Path, session_id: &str, content: &str) -> AppResult<()> {
+    let diff_dir = data_dir.join("storage").join("session_diff");
+    fs::create_dir_all(&diff_dir)?;
+    let path = session_diff_file_path(data_dir, session_id)?;
+    crate::path_safety::validate_descendant(
+        &diff_dir,
+        &path,
+        crate::path_safety::EntryKind::File,
+        true,
+        "OpenCode session_diff 文件",
+    )?;
+    crate::atomic_file::overwrite_with_writer(&path, |file| {
+        file.write_all(content.as_bytes())?;
+        Ok(())
+    })
 }
 
 fn table_exists(connection: &Connection, table: &str) -> AppResult<bool> {
@@ -1368,6 +1505,100 @@ mod tests {
         assert_eq!(rows, 2);
 
         for path in [root, old_cwd, target_cwd] {
+            fs::remove_dir_all(path).ok();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn supports_composite_pk_tables_session_message_and_session_diff_round_trip() -> AppResult<()> {
+        let source = temp_dir("v2-source");
+        let target = temp_dir("v2-target");
+        let cwd = temp_dir("v2-cwd");
+        create_db(&source, true)?;
+        create_db(&target, true)?;
+        for root in [&source, &target] {
+            let connection = Connection::open(crate::opencode_sessions::database_path(root))?;
+            connection.execute_batch(
+                "CREATE TABLE session_message (
+                    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                    seq INTEGER NOT NULL,
+                    type TEXT NOT NULL,
+                    time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY(session_id, seq)
+                 );",
+            )?;
+        }
+        seed(&source, &cwd)?;
+        let src_conn = Connection::open(crate::opencode_sessions::database_path(&source))?;
+        src_conn.execute("INSERT INTO todo VALUES ('ses_test', 1, 'second task')", [])?;
+        src_conn.execute(
+            "INSERT INTO session_message VALUES ('ses_test', 1, 'user', 1000, 1000, ?1)",
+            [serde_json::json!({"role":"user","text":"hello v2"}).to_string()],
+        )?;
+        src_conn.execute(
+            "INSERT INTO session_message VALUES ('ses_test', 2, 'assistant', 2000, 2000, ?1)",
+            [serde_json::json!({"role":"assistant","text":"reply v2"}).to_string()],
+        )?;
+        drop(src_conn);
+
+        let diff_payload = "[{\"file\":\"src/main.rs\",\"additions\":3}]";
+        fs::create_dir_all(source.join("storage").join("session_diff"))?;
+        fs::write(
+            source
+                .join("storage")
+                .join("session_diff")
+                .join("ses_test.json"),
+            diff_payload,
+        )?;
+
+        let snapshot = export_snapshot(&source, "ses_test")?;
+        assert_eq!(snapshot.session_diff.as_deref(), Some(diff_payload));
+        assert!(snapshot
+            .tables
+            .iter()
+            .any(|table| table.name == "session_message" && table.rows.len() == 2));
+
+        // 连续两次 Overwrite 导入，验证 todo(session_id, position) 与 session_message(session_id, seq)
+        // 复合主键冲突处理均正常
+        import_snapshot(&target, &snapshot, None, &ImportMode::Overwrite)?;
+        import_snapshot(&target, &snapshot, None, &ImportMode::Overwrite)?;
+
+        // 直接对已存在复合主键行再次执行 insert_snapshot_rows（不先删），实测 ON CONFLICT(pk1, pk2) DO UPDATE
+        {
+            let mut upsert_conn = open_writable(&crate::opencode_sessions::database_path(&target))?;
+            let tx = upsert_conn.transaction()?;
+            let normalized = normalize_target_cwd(cwd.to_string_lossy().as_ref())?;
+            insert_snapshot_rows(&tx, &snapshot, &normalized, "global", "/")?;
+            tx.commit()?;
+        }
+
+        let dst_conn = Connection::open(crate::opencode_sessions::database_path(&target))?;
+        let todo_count: i64 = dst_conn.query_row(
+            "SELECT COUNT(*) FROM todo WHERE session_id = 'ses_test'",
+            [],
+            |row| row.get(0),
+        )?;
+        let sm_count: i64 = dst_conn.query_row(
+            "SELECT COUNT(*) FROM session_message WHERE session_id = 'ses_test'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(todo_count, 2);
+        assert_eq!(sm_count, 2);
+        assert_eq!(
+            fs::read_to_string(
+                target
+                    .join("storage")
+                    .join("session_diff")
+                    .join("ses_test.json")
+            )?,
+            diff_payload
+        );
+
+        for path in [source, target, cwd] {
             fs::remove_dir_all(path).ok();
         }
         Ok(())

@@ -231,30 +231,137 @@ fn collect_roots(
             }
             continue;
         }
+        if key.starts_with("composerConversationState:") {
+            collect_conversation_state_row(&raw, blobs, live_blobs, queue, errors);
+            continue;
+        }
+        if key.starts_with("composerConvHeaders:") {
+            collect_conv_headers_row(&raw, blobs, live_blobs, queue, errors);
+            continue;
+        }
         if !(key.starts_with("composerData:") || key.starts_with("bubbleId:")) {
             continue;
         }
         let Ok(json) = serde_json::from_slice::<Value>(&raw) else {
             continue;
         };
-        let Some(state) = json.get("conversationState").and_then(Value::as_str) else {
-            continue;
-        };
-        if state.is_empty() {
-            continue;
-        }
-        let Some(decoded) = decode_base64(state) else {
-            // 有这个字段却解不开，说明这一行的引用没能算进来。
-            *errors = errors.saturating_add(1);
-            continue;
-        };
-        for id in scan_blob_refs(&decoded, blobs) {
-            if live_blobs.insert(id) {
-                queue.push_back(id);
-            }
-        }
+        collect_json_conversation_states(&json, blobs, live_blobs, queue, errors);
     }
     Ok(())
+}
+
+/// 扫描 `composerConversationState:<id>` 侧车行中的 blob 根引用。
+///
+/// 该命名空间可能存原始二进制 protobuf、裸/`~` 前缀 base64，或包裹在 JSON 中的状态字段。
+/// 先对原始字节做严格超集扫描，再尝试文本/JSON base64 解码，确保不会误清活跃 blob。
+fn collect_conversation_state_row(
+    raw: &[u8],
+    blobs: &Index,
+    live_blobs: &mut HashSet<Id>,
+    queue: &mut VecDeque<Id>,
+    errors: &mut u32,
+) {
+    mark_blob_refs(raw, blobs, live_blobs, queue);
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+        match &json {
+            Value::String(encoded) => {
+                decode_and_mark_state(encoded.trim(), blobs, live_blobs, queue, errors);
+            }
+            _ => collect_json_conversation_states(&json, blobs, live_blobs, queue, errors),
+        }
+        return;
+    }
+    if let Some(decoded) = decode_base64(trimmed) {
+        mark_blob_refs(&decoded, blobs, live_blobs, queue);
+    } else if trimmed.starts_with('~') {
+        *errors = errors.saturating_add(1);
+    }
+}
+
+/// 扫描 `composerConvHeaders:<id>:*` 块中可能内嵌的 `conversationState` 或原始 blob 引用。
+fn collect_conv_headers_row(
+    raw: &[u8],
+    blobs: &Index,
+    live_blobs: &mut HashSet<Id>,
+    queue: &mut VecDeque<Id>,
+    errors: &mut u32,
+) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw) {
+        collect_json_conversation_states(&json, blobs, live_blobs, queue, errors);
+    } else {
+        mark_blob_refs(raw, blobs, live_blobs, queue);
+    }
+}
+
+fn collect_json_conversation_states(
+    json: &Value,
+    blobs: &Index,
+    live_blobs: &mut HashSet<Id>,
+    queue: &mut VecDeque<Id>,
+    errors: &mut u32,
+) {
+    match json {
+        Value::Object(map) => {
+            if let Some(state) = map.get("conversationState").and_then(Value::as_str) {
+                decode_and_mark_state(state, blobs, live_blobs, queue, errors);
+            }
+            for key in ["headers", "entries", "fullConversationHeadersOnly", "items"] {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    for item in items {
+                        if let Some(state) = item.get("conversationState").and_then(Value::as_str) {
+                            decode_and_mark_state(state, blobs, live_blobs, queue, errors);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(state) = item.get("conversationState").and_then(Value::as_str) {
+                    decode_and_mark_state(state, blobs, live_blobs, queue, errors);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_and_mark_state(
+    state: &str,
+    blobs: &Index,
+    live_blobs: &mut HashSet<Id>,
+    queue: &mut VecDeque<Id>,
+    errors: &mut u32,
+) {
+    if state.is_empty() {
+        return;
+    }
+    let Some(decoded) = decode_base64(state) else {
+        // 有这个字段却解不开，说明这一行的引用没能算进来。
+        *errors = errors.saturating_add(1);
+        return;
+    };
+    mark_blob_refs(&decoded, blobs, live_blobs, queue);
+}
+
+fn mark_blob_refs(
+    buf: &[u8],
+    blobs: &Index,
+    live_blobs: &mut HashSet<Id>,
+    queue: &mut VecDeque<Id>,
+) {
+    for id in scan_blob_refs(buf, blobs) {
+        if live_blobs.insert(id) {
+            queue.push_back(id);
+        }
+    }
 }
 
 /// 顺着 blob 之间的引用做闭包。
@@ -535,6 +642,44 @@ mod tests {
         assert_eq!(sweep.blobs_total, 0);
         assert_eq!(sweep.orphan_rows(), 0);
         assert!(sweep.orphan_keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn composer_conversation_state_and_conv_headers_keep_referenced_blobs_alive() -> AppResult<()> {
+        let connection = memory_db()?;
+        let state_binary_blob = put_blob(&connection, b"state-binary-payload")?;
+        let state_base64_blob = put_blob(&connection, b"state-base64-payload")?;
+        let header_chunk_blob = put_blob(&connection, b"header-chunk-payload")?;
+        let unreachable = put_blob(&connection, b"orphan-payload")?;
+
+        // 原始二进制 protobuf 形式存在 composerConversationState:s1 中
+        let mut raw_proto = vec![0x0a, 0x20];
+        raw_proto.extend_from_slice(&state_binary_blob);
+        connection.execute(
+            "INSERT INTO cursorDiskKV VALUES ('composerConversationState:s1', ?1)",
+            rusqlite::params![raw_proto],
+        )?;
+        // ~base64 文本形式存在 composerConversationState:s2 中
+        connection.execute(
+            "INSERT INTO cursorDiskKV VALUES ('composerConversationState:s2', ?1)",
+            [conversation_state(&[state_base64_blob])],
+        )?;
+        // composerConvHeaders:s3:0 内嵌 conversationState
+        connection.execute(
+            "INSERT INTO cursorDiskKV VALUES ('composerConvHeaders:s3:0', ?1)",
+            [json!([{ "bubbleId": "b1", "conversationState": conversation_state(&[header_chunk_blob]) }]).to_string()],
+        )?;
+
+        let sweep = sweep(&connection)?;
+        assert_eq!(sweep.errors, 0);
+        assert_eq!(sweep.blobs_total, 4);
+        assert_eq!(sweep.blobs_live, 3);
+        assert_eq!(sweep.blob_orphan_rows, 1);
+        assert_eq!(
+            sweep.orphan_keys,
+            vec![format!("{BLOB_PREFIX}{}", hex::encode(unreachable))]
+        );
         Ok(())
     }
 }

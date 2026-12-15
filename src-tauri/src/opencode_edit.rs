@@ -161,6 +161,22 @@ fn open_writable(path: &Path) -> AppResult<Connection> {
     Ok(connection)
 }
 
+const SESSION_MESSAGE_V2_BLOCKED_REASON: &str =
+    "该 OpenCode 会话使用 session_message 新格式，暂不支持编辑或删除消息";
+const MISSING_V1_TABLES_BLOCKED_REASON: &str =
+    "该 OpenCode 数据库使用新版表结构（缺少传统 session/message/part 表），暂不支持编辑或删除消息";
+
+/// 参照 `opencode_fork.rs`，拒绝在 `session_message` 新 schema 会话上执行旧版 message/part 写入。
+fn ensure_editable_v1_schema(connection: &Connection, session_id: &str) -> AppResult<()> {
+    if crate::opencode_sessions::session_uses_v2_messages(connection, session_id)? {
+        return Err(AppError::Other(SESSION_MESSAGE_V2_BLOCKED_REASON.into()));
+    }
+    if !crate::opencode_sessions::legacy_edit_tables_exist(connection)? {
+        return Err(AppError::Other(MISSING_V1_TABLES_BLOCKED_REASON.into()));
+    }
+    Ok(())
+}
+
 fn load_snapshot(
     connection: &Connection,
     database_path: &Path,
@@ -496,6 +512,22 @@ pub fn preview_page(
     let (database, session) = crate::opencode_sessions::resolve_locator(locator)?;
     let connection = open_readonly(&database)?;
     let tx = connection.unchecked_transaction()?;
+    if let Err(blocked) = ensure_editable_v1_schema(&tx, &session) {
+        let events = crate::opencode_sessions::load_preview_page(&tx, &session, offset, limit)?;
+        return Ok(crate::models::PreviewPage {
+            events,
+            capability: Some(crate::models::EditCapability {
+                revision: String::new(),
+                file_sha256: String::new(),
+                thread_id: Some(session),
+                format: "opencode-v2".into(),
+                blocked_reasons: vec![blocked.to_string()],
+                diagnostics: Vec::new(),
+                content_mappings: Vec::new(),
+                projection: None,
+            }),
+        });
+    }
     let snapshot = load_snapshot(&tx, &database, &session)?;
     if expected.is_some() {
         check_revision(&snapshot, expected)?;
@@ -748,6 +780,7 @@ pub fn plan_delete(
     let (database_path, session_id) = crate::opencode_sessions::resolve_locator(locator)?;
     let connection = open_readonly(&database_path)?;
     let tx = connection.unchecked_transaction()?;
+    ensure_editable_v1_schema(&tx, &session_id)?;
     let snapshot = load_snapshot(&tx, &database_path, &session_id)?;
     check_revision(&snapshot, expected)?;
     let events = crate::opencode_sessions::load_preview_events(&tx, &session_id)?;
@@ -767,6 +800,7 @@ pub fn apply_edit_text(
     let (database_path, session_id) = resolve_context(locator, session_id)?;
     let mut connection = open_writable(&database_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_editable_v1_schema(&transaction, &session_id)?;
     let before = load_snapshot(&transaction, &database_path, &session_id)?;
     check_revision(&before, expected)?;
     let events = crate::opencode_sessions::load_preview_events(&transaction, &session_id)?;
@@ -866,6 +900,7 @@ pub fn apply_delete(
     let (database_path, session_id) = resolve_context(locator, session_id)?;
     let mut connection = open_writable(&database_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_editable_v1_schema(&transaction, &session_id)?;
     let before = load_snapshot(&transaction, &database_path, &session_id)?;
     check_revision(&before, expected)?;
     let events = crate::opencode_sessions::load_preview_events(&transaction, &session_id)?;
@@ -956,6 +991,7 @@ pub fn undo_last(
         .ok_or_else(|| AppError::Other("该 OpenCode 会话没有编辑记录".into()))?;
     let mut connection = open_writable(&database_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_editable_v1_schema(&transaction, &session_id)?;
     let before = load_snapshot(&transaction, &database_path, &session_id)?;
     check_revision(&before, expected)?;
     if before.hash != last.after_hash {
@@ -1040,6 +1076,7 @@ pub fn restore_snapshot(
     let mut journal = read_journal(&dir)?;
     let mut connection = open_writable(&database_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_editable_v1_schema(&transaction, &session_id)?;
     let before = load_snapshot(&transaction, &database_path, &session_id)?;
     check_revision(&before, expected)?;
     let pre_restore_name = unique_public_snapshot_name(&dir, "pre-restore")?;
@@ -1094,6 +1131,17 @@ pub fn history(locator: &str, session_id: &str, backup_dir: &str) -> AppResult<E
     let journal = read_journal(&dir)?;
     let connection = open_readonly(&database_path)?;
     let transaction = connection.unchecked_transaction()?;
+    if let Err(blocked) = ensure_editable_v1_schema(&transaction, &session_id) {
+        return Ok(EditHistory {
+            pending_operation: None,
+            restore_available: false,
+            revision: None,
+            entries: Vec::new(),
+            snapshots: Vec::new(),
+            undo_available: false,
+            undo_blocked_reason: Some(blocked.to_string()),
+        });
+    }
     let current = load_snapshot(&transaction, &database_path, &session_id)?;
 
     let mut snapshots = Vec::new();
@@ -1914,6 +1962,84 @@ mod tests {
         )
         .expect_err("path traversal must be rejected");
         assert!(error.to_string().contains("快照名称"));
+        Ok(())
+    }
+
+    #[test]
+    fn guards_mutations_on_session_message_v2_while_keeping_readonly_preview() -> AppResult<()> {
+        let fixture = fixture()?;
+        let connection = open_connection(&fixture)?;
+        connection.execute_batch(
+            "CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+             );",
+        )?;
+        connection.execute(
+            "INSERT INTO session VALUES ('ses_v2', 'global', NULL, 'slug', 'F:\\project', 'V2', '2.0', 1000, 9000, NULL)",
+            [],
+        )?;
+        connection.execute(
+            "INSERT INTO session_message VALUES ('sm_1', 'ses_v2', 'user', 1, 1000, 1000, ?1)",
+            [json!({"role":"user","parts":[{"type":"text","text":"v2 hello"}]}).to_string()],
+        )?;
+        drop(connection);
+
+        let v2_locator = crate::opencode_sessions::encode_locator(
+            &crate::opencode_sessions::database_path(&fixture.data_dir),
+            "ses_v2",
+        )?;
+
+        let page = super::preview_page(&v2_locator, 0, 10, None)?;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].text_summary, "v2 hello");
+        let capability = page.capability.expect("capability");
+        assert_eq!(capability.format, "opencode-v2");
+        assert!(capability
+            .blocked_reasons
+            .iter()
+            .any(|reason| reason.contains("session_message")));
+
+        let history = super::history(&v2_locator, "ses_v2", &backup_dir(&fixture))?;
+        assert!(!history.undo_available);
+        assert!(!history.restore_available);
+        assert!(history
+            .undo_blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("session_message")));
+
+        let plan_err = super::plan_delete(&v2_locator, &[0], None, None)
+            .expect_err("plan_delete must reject session_message");
+        assert!(plan_err.to_string().contains("session_message"));
+
+        let edit_err = super::apply_edit_text(
+            &v2_locator,
+            "ses_v2",
+            &backup_dir(&fixture),
+            0,
+            "mutated",
+            None,
+            None,
+        )
+        .expect_err("apply_edit_text must reject session_message");
+        assert!(edit_err.to_string().contains("session_message"));
+
+        let del_err = super::apply_delete(
+            &v2_locator,
+            "ses_v2",
+            &backup_dir(&fixture),
+            &[0],
+            None,
+            None,
+        )
+        .expect_err("apply_delete must reject session_message");
+        assert!(del_err.to_string().contains("session_message"));
+
         Ok(())
     }
 }

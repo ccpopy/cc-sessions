@@ -331,11 +331,19 @@ fn summarize_file(project_key: &str, path: &Path) -> AppResult<ClaudeMemoryFile>
         .and_then(|value| value.to_str())
         .ok_or_else(|| AppError::Path("Memory 文件名不是有效 UTF-8".into()))?
         .to_string();
-    let title = content
-        .lines()
-        .find_map(|line| line.trim().strip_prefix('#').map(str::trim))
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+    let (frontmatter_name, frontmatter_description, body) = parse_frontmatter(&content);
+    let title = frontmatter_name
+        .or_else(|| {
+            body.lines()
+                .find_map(|line| {
+                    let trimmed = line.trim();
+                    trimmed
+                        .starts_with('#')
+                        .then(|| trimmed.trim_start_matches('#').trim())
+                })
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| {
             Path::new(&file_name)
                 .file_stem()
@@ -343,22 +351,152 @@ fn summarize_file(project_key: &str, path: &Path) -> AppResult<ClaudeMemoryFile>
                 .unwrap_or(&file_name)
                 .to_string()
         });
-    let preview_source = content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or("");
+    let preview_source = frontmatter_description.unwrap_or_else(|| {
+        body.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap_or("")
+            .to_string()
+    });
     Ok(ClaudeMemoryFile {
         project_key: project_key.to_string(),
         file_name: file_name.clone(),
         path: path.to_string_lossy().into_owned(),
         title,
-        preview: truncate(preview_source, PREVIEW_CHARS),
+        preview: truncate(&preview_source, PREVIEW_CHARS),
         bytes: metadata.len(),
         updated_at: modified_seconds(&metadata),
         is_index: file_name.eq_ignore_ascii_case("MEMORY.md"),
         sha256: sha256_bytes(content.as_bytes()),
     })
+}
+
+fn parse_frontmatter(content: &str) -> (Option<String>, Option<String>, &str) {
+    let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let Some(first_newline) = trimmed_bom.find('\n') else {
+        return (None, None, trimmed_bom);
+    };
+    let first_line = trimmed_bom[..first_newline].trim_end_matches('\r').trim();
+    if first_line != "---" {
+        return (None, None, trimmed_bom);
+    }
+
+    let mut cursor = first_newline + 1;
+    let mut header_end: Option<usize> = None;
+    let mut body_start = trimmed_bom.len();
+    while cursor <= trimmed_bom.len() {
+        let rest = &trimmed_bom[cursor..];
+        let (raw_line, next_cursor) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], cursor + pos + 1),
+            None => (rest, trimmed_bom.len() + 1),
+        };
+        let cleaned = raw_line.trim_end_matches('\r').trim();
+        if cleaned == "---" || cleaned == "..." {
+            header_end = Some(cursor);
+            body_start = next_cursor.min(trimmed_bom.len());
+            break;
+        }
+        if next_cursor > trimmed_bom.len() {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    let Some(end) = header_end else {
+        return (None, None, trimmed_bom);
+    };
+
+    let header = &trimmed_bom[first_newline + 1..end];
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut active_block_key: Option<&str> = None;
+    let mut block_lines: Vec<String> = Vec::new();
+
+    let flush_block = |active_key: &mut Option<&str>,
+                       lines: &mut Vec<String>,
+                       name: &mut Option<String>,
+                       description: &mut Option<String>| {
+        if let Some(key) = active_key.take() {
+            let joined = lines.join(" ").trim().to_string();
+            lines.clear();
+            if !joined.is_empty() {
+                match key {
+                    "name" => *name = Some(joined),
+                    "description" => *description = Some(joined),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    for raw_line in header.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(_) = active_block_key {
+            if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+                let piece = line.trim();
+                if !piece.is_empty() {
+                    block_lines.push(piece.to_string());
+                }
+                continue;
+            }
+            flush_block(
+                &mut active_block_key,
+                &mut block_lines,
+                &mut name,
+                &mut description,
+            );
+        }
+        if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if matches!(key, "name" | "description")
+            && matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+        {
+            active_block_key = Some(key);
+            block_lines.clear();
+            continue;
+        }
+        let parsed = unquote_yaml_scalar(value);
+        if parsed.is_empty() {
+            continue;
+        }
+        match key {
+            "name" => name = Some(parsed),
+            "description" => description = Some(parsed),
+            _ => {}
+        }
+    }
+    flush_block(
+        &mut active_block_key,
+        &mut block_lines,
+        &mut name,
+        &mut description,
+    );
+
+    (name, description, &trimmed_bom[body_start..])
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .to_string()
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("''", "'")
+            .trim()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn infer_project_path(project_dir: &Path) -> Option<String> {
@@ -720,6 +858,49 @@ mod tests {
         )?;
         assert_eq!(case_renamed.file.file_name, "PROJECT-NOTES.md");
         assert_eq!(list_files(claude_text, key)?.len(), 1);
+
+        fs::remove_dir_all(claude).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn memory_summary_parses_yaml_frontmatter_and_skips_delimiters() -> AppResult<()> {
+        let (claude, key) = fixture()?;
+        let claude_text = claude.to_string_lossy().into_owned();
+
+        let with_desc = save_file(
+            claude_text.clone(),
+            key.clone(),
+            "feedback_dialog.md".into(),
+            "---\nname: single-dialog-confirm\ndescription: \"Each action gets at most one dialog\"\nmetadata:\n  type: feedback\n---\n\nBody details here.\n".into(),
+            None,
+        )?;
+        assert_eq!(with_desc.file.title, "single-dialog-confirm");
+        assert_eq!(
+            with_desc.file.preview,
+            "Each action gets at most one dialog"
+        );
+
+        let body_fallback = save_file(
+            claude_text.clone(),
+            key.clone(),
+            "project_notes.md".into(),
+            "---\ntype: project\n---\n\n# Real Heading\n\nActual first paragraph.\n".into(),
+            None,
+        )?;
+        assert_eq!(body_fallback.file.title, "Real Heading");
+        assert_eq!(body_fallback.file.preview, "Actual first paragraph.");
+        assert_ne!(body_fallback.file.preview, "---");
+
+        let multiline = save_file(
+            claude_text,
+            key,
+            "multiline.md".into(),
+            "---\nname: folded-rule\ndescription: >\n  Line one\n  line two\n---\n\nBody\n".into(),
+            None,
+        )?;
+        assert_eq!(multiline.file.title, "folded-rule");
+        assert_eq!(multiline.file.preview, "Line one line two");
 
         fs::remove_dir_all(claude).ok();
         Ok(())

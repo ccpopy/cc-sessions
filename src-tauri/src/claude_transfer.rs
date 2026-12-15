@@ -98,6 +98,8 @@ pub fn move_session_cwd_with_options(
 
     #[cfg(unix)]
     native_activity::ensure_stopped()?;
+    #[cfg(windows)]
+    ensure_windows_session_not_active(claude_dir, session_id)?;
     ensure_plain_directory(&paths::claude_projects_dir(claude_dir), "Claude projects")?;
     ensure_plain_directory_path(&destination_project, "Claude 目标项目目录")?;
     let sequence = MOVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -729,6 +731,136 @@ fn remove_empty_directory(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+const SESSION_MARKER_MAX_BYTES: u64 = 64 * 1024;
+
+#[cfg(windows)]
+fn ensure_windows_session_not_active(claude_dir: &Path, session_id: &str) -> AppResult<()> {
+    check_active_session_markers(claude_dir, session_id, windows_is_claude_process_alive)
+}
+
+#[cfg(any(windows, test))]
+fn check_active_session_markers<F>(
+    claude_dir: &Path,
+    session_id: &str,
+    mut is_live_claude_pid: F,
+) -> AppResult<()>
+where
+    F: FnMut(u32) -> bool,
+{
+    let sessions_dir = claude_dir.join("sessions");
+    let Ok(dir_meta) = fs::symlink_metadata(&sessions_dir) else {
+        return Ok(());
+    };
+    if !dir_meta.is_dir() || crate::path_safety::metadata_is_link_or_reparse(&dir_meta) {
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(&sessions_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file()
+            || crate::path_safety::metadata_is_link_or_reparse(&meta)
+            || meta.len() > SESSION_MARKER_MAX_BYTES
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        let marker_session_id = value
+            .get("sessionId")
+            .or_else(|| value.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if marker_session_id != Some(session_id) {
+            continue;
+        }
+        let pid = value
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u32>().ok())
+            });
+        if let Some(pid) = pid {
+            if pid > 0 && is_live_claude_pid(pid) {
+                return Err(AppError::Other(format!(
+                    "[SESSION_BUSY] 检测到 Claude Code 进程 (PID {pid}) 正在使用该会话，请先关闭对应会话后再迁移"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn is_claude_host_exe_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "claude.exe" | "claude-code.exe" | "node.exe" | "bun.exe"
+    )
+}
+
+#[cfg(windows)]
+fn windows_is_claude_process_alive(target_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if target_pid == 0 || target_pid == std::process::id() {
+        return false;
+    }
+
+    struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return false;
+    }
+    loop {
+        if entry.th32ProcessID == target_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|value| *value == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            return is_claude_host_exe_name(&exe);
+        }
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            return false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1224,6 +1356,51 @@ mod tests {
         let tail = fs::read_to_string(&source)?;
         assert!(tail.contains("\"type\":\"custom-title\""));
         assert!(tail.contains("\"customTitle\":\"Renamed\""));
+        fs::remove_dir_all(claude.parent().unwrap_or(&claude)).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn active_session_markers_block_only_confirmed_live_matching_session() -> AppResult<()> {
+        let (claude, _, _) = fixture()?;
+        let sessions_dir = claude.join("sessions");
+        fs::create_dir_all(&sessions_dir)?;
+        fs::write(
+            sessions_dir.join("12345.json"),
+            serde_json::json!({
+                "pid": 12345,
+                "sessionId": "session-1",
+                "version": "2.1.339"
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            sessions_dir.join("67890.json"),
+            serde_json::json!({
+                "pid": 67890,
+                "sessionId": "other-session"
+            })
+            .to_string(),
+        )?;
+
+        // 目标会话对应的 PID 存活 -> 拦截并带 SESSION_BUSY
+        let blocked = check_active_session_markers(&claude, "session-1", |pid| pid == 12345)
+            .expect_err("live matching Claude process must block move");
+        assert!(blocked.to_string().contains("SESSION_BUSY"));
+
+        // 过期残余 marker（PID 已死）-> 不误拦
+        check_active_session_markers(&claude, "session-1", |_| false)?;
+
+        // 仅其他会话的 PID 存活 -> 不误拦
+        check_active_session_markers(&claude, "session-1", |pid| pid == 67890)?;
+
+        assert!(is_claude_host_exe_name("claude.exe"));
+        assert!(is_claude_host_exe_name("Claude.EXE"));
+        assert!(is_claude_host_exe_name("node.exe"));
+        assert!(is_claude_host_exe_name("bun.exe"));
+        assert!(!is_claude_host_exe_name("notepad.exe"));
+        assert!(!is_claude_host_exe_name("cc-sessions.exe"));
+
         fs::remove_dir_all(claude.parent().unwrap_or(&claude)).ok();
         Ok(())
     }

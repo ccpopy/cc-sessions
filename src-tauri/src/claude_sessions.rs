@@ -21,6 +21,217 @@ const PROVIDER: &str = "claude";
 const SUBAGENT_SOURCE: &str = "subagent";
 const TITLE_MAX_CHARS: usize = 80;
 const PREVIEW_CAPACITY_HINT_MAX: usize = 1024;
+const PREVIEW_META_SCAN_LIMIT: usize = 256;
+const SUBAGENT_META_MAX_BYTES: u64 = 256 * 1024;
+
+fn is_claude_internal_noise_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "api-request"
+            | "api-request-blob"
+            | "api-request-shape"
+            | "api-request-route"
+            | "session-owner"
+            | "atis-latch"
+            | "last-prompt"
+            | "mode"
+            | "permission-mode"
+            | "file-history-delta"
+            | "file-history-snapshot"
+            | "tools-used"
+            | "cost-state"
+            | "queue-operation"
+    )
+}
+
+fn is_claude_summary_skippable_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "api-request"
+            | "api-request-blob"
+            | "api-request-shape"
+            | "api-request-route"
+            | "atis-latch"
+            | "mode"
+            | "permission-mode"
+            | "file-history-delta"
+            | "file-history-snapshot"
+            | "tools-used"
+            | "cost-state"
+            | "queue-operation"
+    )
+}
+
+fn is_synthetic_model(model: &str) -> bool {
+    model == "<synthetic>" || model.eq_ignore_ascii_case("synthetic")
+}
+
+/// Zero-allocation scanner for a JSON object's top-level `"type"` string field.
+/// Returns `None` if malformed or escaped so callers safely fall back to `serde_json`.
+fn peek_top_level_json_type(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b'"') => {}
+            _ => return None,
+        }
+        let (key, key_escaped) = scan_json_string(line, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(bytes, &mut i);
+        if !key_escaped && key == "type" {
+            if bytes.get(i) != Some(&b'"') {
+                return None;
+            }
+            let (value, value_escaped) = scan_json_string(line, &mut i)?;
+            return (!value_escaped).then_some(value);
+        }
+        skip_json_value(bytes, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_json_string<'a>(s: &'a str, i: &mut usize) -> Option<(&'a str, bool)> {
+    let bytes = s.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    let mut has_escape = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                has_escape = true;
+                *i += 2;
+            }
+            b'"' => {
+                let slice = &s[start..*i];
+                *i += 1;
+                return Some((slice, has_escape));
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> Option<()> {
+    match bytes.get(*i)? {
+        b'"' => {
+            *i += 1;
+            while *i < bytes.len() {
+                match bytes[*i] {
+                    b'\\' => *i += 2,
+                    b'"' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => *i += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            while *i < bytes.len() {
+                let b = bytes[*i];
+                if in_string {
+                    if b == b'\\' {
+                        *i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    *i += 1;
+                } else {
+                    match b {
+                        b'"' => {
+                            in_string = true;
+                            *i += 1;
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            *i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            *i += 1;
+                            if depth == 0 {
+                                return Some(());
+                            }
+                        }
+                        _ => *i += 1,
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            let start = *i;
+            while let Some(&b) = bytes.get(*i) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *i += 1;
+            }
+            (*i > start).then_some(())
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubagentMeta {
+    agent_type: Option<String>,
+    description: Option<String>,
+    picked_effort_model: Option<String>,
+}
+
+fn read_subagent_meta(transcript_path: &Path) -> Option<SubagentMeta> {
+    let meta_path = transcript_path.with_extension("meta.json");
+    let metadata = fs::symlink_metadata(&meta_path).ok()?;
+    if crate::path_safety::metadata_is_link_or_reparse(&metadata)
+        || !metadata.is_file()
+        || metadata.len() > SUBAGENT_META_MAX_BYTES
+    {
+        return None;
+    }
+    let content = fs::read_to_string(&meta_path).ok()?;
+    let value: Value = serde_json::from_str(&content).ok()?;
+    Some(SubagentMeta {
+        agent_type: string_field(&value, "agentType"),
+        description: string_field(&value, "description"),
+        picked_effort_model: string_field(&value, "pickedEffortModel")
+            .filter(|m| !is_synthetic_model(m)),
+    })
+}
 
 pub fn scan_sessions(claude_dir: &Path) -> AppResult<Vec<SessionSummary>> {
     scan_sessions_impl(claude_dir, None)
@@ -77,19 +288,31 @@ pub fn preview_range(path: &str, offset: usize, limit: usize) -> AppResult<Vec<P
         return Ok(Vec::new());
     }
     let f = File::open(PathBuf::from(path))?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
     let mut out = Vec::with_capacity(preview_capacity_hint(limit));
     let mut event_index = 0usize;
-    for (i, line) in reader.lines().enumerate() {
-        let line = line?;
+    let mut line_index = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let i = line_index;
+        line_index += 1;
+        let trimmed = line.trim();
         crate::operation_metrics::record(|c| {
-            c.read_bytes += line.len() as u64;
+            c.read_bytes += trimmed.len() as u64;
             c.parsed_lines += 1;
         });
-        if line.trim().is_empty() {
+        if trimmed.is_empty() {
             continue;
         }
-        if let Ok(raw) = serde_json::from_str::<Value>(&line) {
+        if peek_top_level_json_type(trimmed).is_some_and(is_claude_internal_noise_type) {
+            continue;
+        }
+        if let Ok(raw) = serde_json::from_str::<Value>(trimmed) {
             if let Some(event) = classify_preview(i, raw) {
                 if event_index < offset {
                     event_index += 1;
@@ -112,48 +335,62 @@ fn preview_capacity_hint(limit: usize) -> usize {
 
 pub fn preview_meta(path: &str) -> AppResult<SessionMetaBrief> {
     let f = File::open(PathBuf::from(path))?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
     let path_ref = Path::new(path);
     let is_subagent = is_agent_session(path_ref);
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut id = if is_subagent {
+        infer_session_id_from_filename(path_ref)
+    } else {
+        None
+    };
+    let mut timestamp: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut cli_version: Option<String> = None;
+    let mut parsed_lines = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let raw: Value = serde_json::from_str(&line)?;
-        return Ok(SessionMetaBrief {
-            id: if is_subagent {
-                infer_session_id_from_filename(path_ref)
-            } else {
-                raw.get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| infer_session_id_from_filename(path_ref))
-            },
-            timestamp: raw
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .map(String::from),
-            cwd: raw.get("cwd").and_then(Value::as_str).map(String::from),
-            originator: None,
-            cli_version: raw.get("version").and_then(Value::as_str).map(String::from),
-            source: Some(
-                if is_subagent {
-                    SUBAGENT_SOURCE
-                } else {
-                    PROVIDER
-                }
-                .to_string(),
-            ),
-            model_provider: Some(PROVIDER.to_string()),
-        });
+        if peek_top_level_json_type(trimmed).is_some_and(is_claude_summary_skippable_type) {
+            continue;
+        }
+        let raw: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        parsed_lines += 1;
+        if !is_subagent && id.is_none() {
+            id = string_field(&raw, "sessionId");
+        }
+        if timestamp.is_none() {
+            timestamp = string_field(&raw, "timestamp");
+        }
+        if cwd.is_none() {
+            cwd = string_field(&raw, "cwd");
+        }
+        if cli_version.is_none() {
+            cli_version = string_field(&raw, "version");
+        }
+        if id.is_some() && timestamp.is_some() && cwd.is_some() && cli_version.is_some() {
+            break;
+        }
+        if parsed_lines >= PREVIEW_META_SCAN_LIMIT {
+            break;
+        }
     }
     Ok(SessionMetaBrief {
-        id: infer_session_id_from_filename(Path::new(path)),
-        timestamp: None,
-        cwd: None,
+        id: id.or_else(|| infer_session_id_from_filename(path_ref)),
+        timestamp,
+        cwd,
         originator: None,
-        cli_version: None,
+        cli_version,
         source: Some(
             if is_subagent {
                 SUBAGENT_SOURCE
@@ -354,12 +591,18 @@ pub fn validate_main_transcript(
 fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<SessionSummary>> {
     crate::operation_metrics::record(|c| c.parsed_files += 1);
     let is_subagent = is_agent_session(path);
+    let subagent_meta = if is_subagent {
+        read_subagent_meta(path)
+    } else {
+        None
+    };
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut session_id: Option<String> = None;
     let mut agent_id = infer_agent_id_from_filename(path);
     let mut agent_role: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut git_branch: Option<String> = None;
     let mut created_at: Option<i64> = None;
     let mut updated_at: Option<i64> = None;
     let mut first_user_message: Option<String> = None;
@@ -373,17 +616,26 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
     let mut tokens_used = 0i64;
     let mut reasoning_effort: Option<String> = None;
 
-    for line in reader.lines() {
+    let mut line = String::new();
+    loop {
         ensure_not_cancelled(cancel)?;
-        let line = line?;
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let trimmed_line = line.trim();
         crate::operation_metrics::record(|c| {
-            c.read_bytes += line.len() as u64;
+            c.read_bytes += trimmed_line.len() as u64;
             c.parsed_lines += 1;
         });
-        if line.trim().is_empty() {
+        if trimmed_line.is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(&line) {
+        if peek_top_level_json_type(trimmed_line).is_some_and(is_claude_summary_skippable_type) {
+            continue;
+        }
+        let value: Value = match serde_json::from_str(trimmed_line) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -406,12 +658,18 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
         if cwd.is_none() {
             cwd = value.get("cwd").and_then(Value::as_str).map(String::from);
         }
+        assign_if_some(&mut git_branch, string_field(&value, "gitBranch"));
         if let Some(ts) = value.get("timestamp").and_then(parse_timestamp_to_seconds) {
             created_at.get_or_insert(ts);
             updated_at = Some(ts);
         }
 
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(level) = first_string_field(&value, &["perTurnEffort", "effort"])
+            .and_then(|raw| normalize_effort_level(&raw))
+        {
+            reasoning_effort = Some(level);
+        }
         assign_if_some(&mut session_title, hook_session_title(&value));
         match event_type {
             "ai-title" => {
@@ -435,45 +693,57 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
             _ => {}
         }
 
-        if let Some(message) = value.get("message") {
-            if model.is_none() {
-                model = message
+        if matches!(event_type, "user" | "assistant") {
+            if let Some(message) = value.get("message") {
+                if let Some(candidate) = message
                     .get("model")
                     .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| value.get("model").and_then(Value::as_str).map(String::from));
-            }
-            tokens_used += usage_tokens(message.get("usage"));
-            tokens_used += usage_tokens(value.get("usage"));
+                    .or_else(|| value.get("model").and_then(Value::as_str))
+                    .or_else(|| value.get("requestedModel").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !is_synthetic_model(m))
+                {
+                    model = Some(candidate.to_string());
+                }
+                tokens_used += usage_tokens(message.get("usage"));
+                tokens_used += usage_tokens(value.get("usage"));
 
-            let role = message
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let text = message.get("content").map(extract_text).unwrap_or_default();
-            let trimmed = text.trim();
-            let is_user = event_type == "user" || role == "user";
-            let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
-            let is_sidechain = value.get("isSidechain").and_then(Value::as_bool) == Some(true);
-            let visible_message = !is_meta && (is_subagent || !is_sidechain);
-            if first_user_message.is_none()
-                && is_user
-                && visible_message
-                && !trimmed.is_empty()
-                && !is_generated_user_prompt(trimmed)
-            {
-                first_user_message = Some(trimmed.to_string());
-            }
-            if visible_message && !trimmed.is_empty() {
-                tail_summary = Some(trimmed.to_string());
-            }
-            if is_user {
-                if let Some(level) = parse_effort_level(trimmed) {
-                    reasoning_effort = Some(level);
+                let role = message
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let text = message.get("content").map(extract_text).unwrap_or_default();
+                let trimmed = text.trim();
+                let is_user = event_type == "user" && role != "assistant";
+                let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
+                let is_sidechain = value.get("isSidechain").and_then(Value::as_bool) == Some(true);
+                let visible_message = !is_meta && (is_subagent || !is_sidechain);
+                if first_user_message.is_none()
+                    && is_user
+                    && visible_message
+                    && !trimmed.is_empty()
+                    && !is_generated_user_prompt(trimmed)
+                {
+                    first_user_message = Some(trimmed.to_string());
+                }
+                if visible_message && !trimmed.is_empty() {
+                    tail_summary = Some(trimmed.to_string());
+                }
+                if is_user {
+                    if let Some(level) = parse_effort_level(trimmed) {
+                        reasoning_effort = Some(level);
+                    }
                 }
             }
         }
     }
+
+    let (subagent_type, subagent_description, subagent_model) = match subagent_meta {
+        Some(meta) => (meta.agent_type, meta.description, meta.picked_effort_model),
+        None => (None, None, None),
+    };
+    let agent_role = subagent_type.or(agent_role);
+    let model = model.or(subagent_model);
 
     let parent_session_id = session_id.clone();
     let id = if is_subagent {
@@ -489,6 +759,7 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
         .or(session_title)
         .or(ai_title)
         .or(summary_title)
+        .or(subagent_description)
         .or_else(|| first_user_message.clone())
         .or(last_prompt)
         .or(tail_summary)
@@ -525,7 +796,7 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
         updated_at: updated_at.or(created_at).unwrap_or(0),
         activity_at_ms: None,
         archived: false,
-        git_branch: None,
+        git_branch,
         rollout_bytes: bytes,
         logs_count: 0,
         has_backup: false,
@@ -544,6 +815,9 @@ pub(crate) fn classify_preview(index: usize, raw: Value) -> Option<PreviewEvent>
         .and_then(Value::as_str)
         .unwrap_or("message")
         .to_string();
+    if is_claude_internal_noise_type(&kind) {
+        return None;
+    }
     if raw.get("isMeta").and_then(Value::as_bool) == Some(true) {
         return Some(PreviewEvent {
             index,
@@ -554,11 +828,14 @@ pub(crate) fn classify_preview(index: usize, raw: Value) -> Option<PreviewEvent>
             raw,
         });
     }
-    let Some(message) = raw.get("message") else {
+    let Some(message) = raw
+        .get("message")
+        .filter(|_| matches!(kind.as_str(), "user" | "assistant" | "message"))
+    else {
         return Some(PreviewEvent {
             index,
             timestamp,
-            role: if matches!(kind.as_str(), "summary" | "custom-title") {
+            role: if matches!(kind.as_str(), "summary" | "custom-title" | "ai-title") {
                 "meta".into()
             } else {
                 "other".into()
@@ -608,11 +885,29 @@ fn claude_non_message_summary(raw: &Value) -> String {
         "stderr",
         "command",
     ] {
-        if let Some(text) = raw.get(key).and_then(Value::as_str) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return truncate_summary(trimmed, 120);
+        if let Some(value) = raw.get(key) {
+            let text = match value {
+                Value::String(s) => s.trim().to_string(),
+                _ if key == "content" => extract_text(value).trim().to_string(),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                return truncate_summary(&text, 120);
             }
+        }
+    }
+    if let Some(message) = raw.get("message") {
+        let text = match message {
+            Value::String(s) => s.trim().to_string(),
+            _ => message
+                .get("content")
+                .map(extract_text)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        };
+        if !text.is_empty() {
+            return truncate_summary(&text, 120);
         }
     }
     raw.get("type")
@@ -664,6 +959,7 @@ pub(crate) fn is_generated_user_prompt(text: &str) -> bool {
     trimmed.starts_with("Caveat:")
         || trimmed.starts_with('/')
         || trimmed.starts_with("# AGENTS.md")
+        || trimmed.starts_with("<system-reminder>")
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<command-message>")
         || trimmed.starts_with("<command-args>")
@@ -887,6 +1183,16 @@ fn extract_text_from_item(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         return Some(format!("[Tool: {name}]"));
+    }
+    if item_type == "tool_addition" {
+        return item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| format!("[Tool Added: {name}]"));
+    }
+    if item_type == "image" {
+        return Some("[Image]".to_string());
     }
     if item_type == "tool_result" {
         if let Some(content) = item.get("content") {
@@ -1558,6 +1864,229 @@ mod tests {
             events.last().map(|event| event.text_summary.as_str()),
             Some("answer")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_api_request_blob_and_internal_wire_events_in_scan_meta_and_preview() -> AppResult<()>
+    {
+        let claude = temp_dir("cc-session-manager-claude-21339-test");
+        let giant_blob = "x".repeat(64 * 1024);
+        let file = write_session_values(
+            &claude,
+            "claude-21339.jsonl",
+            vec![
+                serde_json::json!({
+                    "type": "session-owner",
+                    "accountUuid": "acct-1",
+                    "sessionId": "claude-21339"
+                }),
+                serde_json::json!({
+                    "type": "api-request-blob",
+                    "sessionId": "claude-21339",
+                    "message": {
+                        "role": "user",
+                        "content": format!("<system-reminder>hijack {giant_blob}</system-reminder>")
+                    }
+                }),
+                serde_json::json!({
+                    "type": "api-request-shape",
+                    "sessionId": "claude-21339",
+                    "shape": giant_blob
+                }),
+                serde_json::json!({
+                    "type": "api-request",
+                    "sessionId": "claude-21339"
+                }),
+                serde_json::json!({
+                    "type": "atis-latch",
+                    "sessionId": "claude-21339"
+                }),
+                serde_json::json!({
+                    "type": "mode",
+                    "sessionId": "claude-21339",
+                    "mode": "default"
+                }),
+                serde_json::json!({
+                    "type": "file-history-delta",
+                    "sessionId": "claude-21339"
+                }),
+                serde_json::json!({
+                    "type": "tools-used",
+                    "sessionId": "claude-21339"
+                }),
+                serde_json::json!({
+                    "sessionId": "claude-21339",
+                    "cwd": "F:\\work\\claude-21339",
+                    "gitBranch": "feat/adapt-21339",
+                    "version": "2.1.339",
+                    "timestamp": "2026-12-15T01:00:00Z",
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": "please fix {\"type\":\"api-request-blob\"} handling"
+                    }
+                }),
+                serde_json::json!({
+                    "sessionId": "claude-21339",
+                    "cwd": "F:\\work\\claude-21339",
+                    "gitBranch": "feat/adapt-21339",
+                    "effort": "high",
+                    "timestamp": "2026-12-15T01:00:10Z",
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [{"type": "text", "text": "working on it"}]
+                    }
+                }),
+                serde_json::json!({
+                    "sessionId": "claude-21339",
+                    "timestamp": "2026-12-15T01:00:15Z",
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "model": "<synthetic>",
+                        "content": [{"type": "text", "text": "synthetic notice"}]
+                    }
+                }),
+                serde_json::json!({
+                    "sessionId": "claude-21339",
+                    "perTurnEffort": "max",
+                    "timestamp": "2026-12-15T01:00:20Z",
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-opus-4-6",
+                        "usage": {"input_tokens": 5, "output_tokens": 5},
+                        "content": [{"type": "text", "text": "done"}]
+                    }
+                }),
+                serde_json::json!({
+                    "sessionId": "claude-21339",
+                    "timestamp": "2026-12-15T01:00:25Z",
+                    "type": "last-prompt",
+                    "lastPrompt": "please fix api-request-blob"
+                }),
+            ],
+        )?;
+
+        let sessions = scan_sessions(&claude)?;
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(
+            session.first_user_message,
+            "please fix {\"type\":\"api-request-blob\"} handling"
+        );
+        assert_eq!(
+            session.title,
+            "please fix {\"type\":\"api-request-blob\"} handling"
+        );
+        assert_eq!(session.git_branch.as_deref(), Some("feat/adapt-21339"));
+        assert_eq!(session.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(session.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(session.tokens_used, 40);
+
+        let meta = preview_meta(&file.to_string_lossy())?;
+        assert_eq!(meta.id.as_deref(), Some("claude-21339"));
+        assert_eq!(meta.cwd.as_deref(), Some("F:\\work\\claude-21339"));
+        assert_eq!(meta.cli_version.as_deref(), Some("2.1.339"));
+        assert_eq!(meta.timestamp.as_deref(), Some("2026-12-15T01:00:00Z"));
+
+        let events = preview_range(&file.to_string_lossy(), 0, 50)?;
+        fs::remove_dir_all(&claude).ok();
+        let roles = events.iter().map(|e| e.role.as_str()).collect::<Vec<_>>();
+        assert_eq!(roles, vec!["user", "assistant", "assistant", "assistant"]);
+        assert_eq!(
+            events[0].text_summary,
+            "please fix {\"type\":\"api-request-blob\"} handling"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_message_summary_extracts_message_content_for_meta_and_antigravity_events() {
+        let system_msg = serde_json::json!({
+            "type": "system_message",
+            "timestamp": "2026-12-15T01:00:00Z",
+            "isMeta": true,
+            "message": {
+                "role": "system",
+                "content": [{"type": "text", "text": "Antigravity system instructions"}]
+            }
+        });
+        let event = classify_preview(0, system_msg).expect("system_message event");
+        assert_eq!(event.role, "meta");
+        assert_eq!(event.text_summary, "Antigravity system instructions");
+
+        let checkpoint = serde_json::json!({
+            "type": "checkpoint",
+            "timestamp": "2026-12-15T01:01:00Z",
+            "isMeta": true,
+            "message": {
+                "role": "system",
+                "content": "Checkpoint saved before refactor"
+            }
+        });
+        let cp_event = classify_preview(1, checkpoint).expect("checkpoint event");
+        assert_eq!(cp_event.role, "meta");
+        assert_eq!(cp_event.text_summary, "Checkpoint saved before refactor");
+
+        let claude_meta = serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": "Local command caveat note"
+            }
+        });
+        let meta_event = classify_preview(2, claude_meta).expect("meta event");
+        assert_eq!(meta_event.role, "meta");
+        assert_eq!(meta_event.text_summary, "Local command caveat note");
+    }
+
+    #[test]
+    fn reads_subagent_sibling_meta_json_for_role_description_and_model() -> AppResult<()> {
+        let claude = temp_dir("cc-session-manager-claude-subagent-meta-test");
+        let subagents_dir = claude
+            .join("projects")
+            .join("sample-project")
+            .join("parent-1")
+            .join("subagents");
+        fs::create_dir_all(&subagents_dir)?;
+        let transcript = subagents_dir.join("agent-sub001.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "sessionId": "parent-1",
+                    "agentId": "sub001",
+                    "cwd": "F:\\work\\sample-project",
+                    "timestamp": "2026-12-15T01:00:00Z",
+                    "type": "user",
+                    "isSidechain": true,
+                    "message": {"role": "user", "content": "very long boilerplate prompt"}
+                })
+            ),
+        )?;
+        fs::write(
+            subagents_dir.join("agent-sub001.meta.json"),
+            serde_json::json!({
+                "agentType": "trellis-implement",
+                "description": "Implement provider backend fixes",
+                "pickedEffortModel": "claude-opus-4-6"
+            })
+            .to_string(),
+        )?;
+
+        let sessions = scan_sessions(&claude)?;
+        fs::remove_dir_all(&claude).ok();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].agent_role.as_deref(), Some("trellis-implement"));
+        assert_eq!(sessions[0].title, "Implement provider backend fixes");
+        assert_eq!(sessions[0].model.as_deref(), Some("claude-opus-4-6"));
         Ok(())
     }
 }
