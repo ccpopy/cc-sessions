@@ -2620,7 +2620,7 @@ mod tests {
         let events = preview_range(locator, 0, 50).unwrap();
         assert_eq!(events.len(), 7);
         assert_eq!(events[0].role, "user");
-        assert_eq!(events[0].text_summary, "check image");
+        assert_eq!(events[0].text_summary, "check image\n[Image]");
         assert_eq!(
             events[0].raw["antigravity"]["media"][0]["path"],
             "C:/tmp/shot.png"
@@ -2638,6 +2638,7 @@ mod tests {
             events[2].raw["message"]["content"][0]["id"]
         );
         assert_eq!(events[4].role, "meta");
+        assert_eq!(events[4].text_summary, "compacted");
         assert_eq!(events[5].role, "assistant");
         assert_eq!(events[6].kind, "turn_error");
 
