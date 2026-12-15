@@ -174,15 +174,24 @@ export function PreviewDialog({
   onEdited,
   initialJump,
 }: Props) {
+  const lastSessionRef = useRef<SessionSummary | null>(session);
+  const lastCustomRolloutRef = useRef<string | undefined>(customRolloutPath);
+  if (open) {
+    lastSessionRef.current = session;
+    lastCustomRolloutRef.current = customRolloutPath;
+  }
+  const displaySession = open ? session : (session ?? lastSessionRef.current);
+  const displayCustomRollout = open ? customRolloutPath : (customRolloutPath ?? lastCustomRolloutRef.current);
   const rolloutPath = customRolloutPath ?? session?.rollout_path ?? "";
-  const provider = session?.provider ?? "codex";
+  const displayRollout = displayCustomRollout ?? displaySession?.rollout_path ?? "";
+  const provider = displaySession?.provider ?? "codex";
   const displayRolloutPath =
-    provider === "antigravity" ? antigravityDisplayPath(rolloutPath) : rolloutPath;
+    provider === "antigravity" ? antigravityDisplayPath(displayRollout) : displayRollout;
   const antigravityArtifactsDir =
-    provider === "antigravity" ? antigravityBrainDir(rolloutPath) : null;
+    provider === "antigravity" ? antigravityBrainDir(displayRollout) : null;
   const ProviderIcon = providerIcon(provider);
-  const displayTitle = session
-    ? sessionDisplayTitle(session.title, session.first_user_message)
+  const displayTitle = displaySession
+    ? sessionDisplayTitle(displaySession.title, displaySession.first_user_message)
     : "预览会话";
   const [events, setEvents] = useState<PreviewEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -253,14 +262,14 @@ export function PreviewDialog({
     && (capability?.format !== "paginated" || paginatedTargets([event]).length === 1);
   const relatedSubagents = useMemo(() => {
     if (
-      !session ||
-      (session.provider !== "codex" && session.provider !== "antigravity") ||
+      !displaySession ||
+      (displaySession.provider !== "codex" && displaySession.provider !== "antigravity") ||
       customRolloutPath
     ) {
       return [];
     }
-    return collectRelatedSubagents(session.id, allSessions, session.provider);
-  }, [allSessions, customRolloutPath, session]);
+    return collectRelatedSubagents(displaySession.id, allSessions, displaySession.provider);
+  }, [allSessions, customRolloutPath, displaySession]);
 
   const previewOnlyMessages = appSettings?.preview_only_messages;
   const previewCollapseProcess = appSettings?.preview_collapse_process;
@@ -1322,23 +1331,23 @@ export function PreviewDialog({
               <DialogDescription className="sr-only">
                 查看会话消息、过程事件和对话时间线。
               </DialogDescription>
-              {session && (
+              {displaySession && (
                 <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   <span className="text-foreground/70">{sourceLabel}</span>
-                  {session.model && (
+                  {displaySession.model && (
                     <>
                       <Dot />
                       <Badge variant="secondary" className="h-5 px-1.5 font-normal">
-                        {session.model}
-                        {session.reasoning_effort ? ` · ${session.reasoning_effort}` : ""}
+                        {displaySession.model}
+                        {displaySession.reasoning_effort ? ` · ${displaySession.reasoning_effort}` : ""}
                       </Badge>
                     </>
                   )}
-                  {session.tokens_used > 0 && (
+                  {displaySession.tokens_used > 0 && (
                     <>
                       <Dot />
                       <span className="tabular-nums">
-                        {humanTokens(session.tokens_used)} token
+                        {humanTokens(displaySession.tokens_used)} token
                       </span>
                     </>
                   )}
@@ -1479,11 +1488,11 @@ export function PreviewDialog({
               </>
             )}
             <PreviewToolbarActions
-              hasSession={!!session}
-              canCopyResume={provider !== "antigravity" || Boolean(session?.resume_command?.trim())}
+              hasSession={!!displaySession}
+              canCopyResume={provider !== "antigravity" || Boolean(displaySession?.resume_command?.trim())}
               canOpenEditHistory={
                 !customRolloutPath &&
-                !!session &&
+                !!displaySession &&
                 !!backupDir &&
                 provider !== "cursor" &&
                 provider !== "antigravity"
@@ -1530,7 +1539,7 @@ export function PreviewDialog({
             <div ref={contentRef} className="mx-auto w-full max-w-3xl min-w-0 space-y-4 overflow-x-hidden px-6 py-6">
               {(!onlyMsg || provider === "antigravity") && relatedSubagents.length > 0 && (
                 <SubagentOverview
-                  key={`${session?.id}:${onlyMsg ? "msg" : "all"}`}
+                  key={`${displaySession?.id}:${onlyMsg ? "msg" : "all"}`}
                   items={relatedSubagents}
                   label={provider === "antigravity" ? "子会话" : "子智能体"}
                   defaultOpen={!onlyMsg}
@@ -1650,7 +1659,7 @@ export function PreviewDialog({
     <Dialog open={sessionInfoOpen} onOpenChange={setSessionInfoOpen}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[640px]">
         <DialogHeader><DialogTitle>会话信息</DialogTitle><DialogDescription className="sr-only">数据来源与编辑状态。</DialogDescription></DialogHeader>
-        <dl className="space-y-2 break-all text-xs"><dt className="text-muted-foreground">来源</dt><dd>{sourceLabel}</dd><dt className="text-muted-foreground">会话 ID</dt><dd className="font-mono">{session?.id}</dd><dt className="text-muted-foreground">会话路径</dt><dd className="font-mono">{displayRolloutPath}</dd>{antigravityArtifactsDir && <><dt className="text-muted-foreground">产物目录</dt><dd className="font-mono">{antigravityArtifactsDir}</dd></>}<dt className="text-muted-foreground">工作目录</dt><dd>{session?.cwd}</dd><dt className="text-muted-foreground">已加载 / 总底层记录</dt><dd>{events.length} / {totalEvents || "未知"}</dd></dl>
+        <dl className="space-y-2 break-all text-xs"><dt className="text-muted-foreground">来源</dt><dd>{sourceLabel}</dd><dt className="text-muted-foreground">会话 ID</dt><dd className="font-mono">{displaySession?.id}</dd><dt className="text-muted-foreground">会话路径</dt><dd className="font-mono">{displayRolloutPath}</dd>{antigravityArtifactsDir && <><dt className="text-muted-foreground">产物目录</dt><dd className="font-mono">{antigravityArtifactsDir}</dd></>}<dt className="text-muted-foreground">工作目录</dt><dd>{displaySession?.cwd}</dd><dt className="text-muted-foreground">已加载 / 总底层记录</dt><dd>{events.length} / {totalEvents || "未知"}</dd></dl>
         {!!capability?.blocked_reasons.length && <div className="space-y-2 rounded-md border p-3 text-xs"><strong>编辑暂不可用</strong>{capability.blocked_reasons.map((reason, i) => <p key={i} className="break-all">{reason}</p>)}<Button variant="outline" size="sm" disabled={mutating || loading} onClick={() => void reloadPreservingView()}>重新检查</Button></div>}
         {capability?.projection && <details className="rounded-md border p-3 text-xs"><summary className="cursor-pointer">日志身份与投影同步详情</summary><p className="my-2">{capability.projection.message}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(capability.projection, null, 2)}</pre></details>}
         {capability?.diagnostics?.map((reason, i) => <div key={i} className="break-all rounded-md border border-amber-500/40 p-3 text-xs">{reason}</div>)}
@@ -1661,7 +1670,7 @@ export function PreviewDialog({
     <PreviewMutationDialogs
       provider={provider}
       sourceLabel={sourceLabel}
-      sessionId={session?.id ?? ""}
+      sessionId={displaySession?.id ?? ""}
       rolloutPath={rolloutPath}
       onSelectTurn={(turn) => void selectWholeTurn(turn)}
       edit={{

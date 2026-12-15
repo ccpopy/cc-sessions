@@ -155,10 +155,10 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
                     key={value}
                     htmlFor={`convert-to-${value}`}
                     className={cn(
-                      "flex flex-1 cursor-pointer items-center gap-2 rounded-md border p-3 transition-colors",
+                      "flex flex-1 cursor-pointer items-center gap-2 rounded-md border p-3 transition-none",
                       selected
                         ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
-                        : "bg-muted/30 hover:bg-muted/50",
+                        : "border-border bg-muted/30 ring-0 hover:bg-muted/50",
                     )}
                   >
                     <RadioGroupItem id={`convert-to-${value}`} value={value} />
@@ -180,10 +180,10 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
           <Label
             htmlFor="convert-simple"
             className={cn(
-              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-none",
               conversionMode === "simple"
                 ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
-                : "bg-muted/30 hover:bg-muted/50",
+                : "border-border bg-muted/30 ring-0 hover:bg-muted/50",
             )}
           >
             <RadioGroupItem id="convert-simple" value="simple" className="mt-0.5" />
@@ -197,10 +197,10 @@ export function ConvertSessionDialog({ target, onOpenChange, onDone }: Props) {
           <Label
             htmlFor="convert-native"
             className={cn(
-              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+              "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-none",
               conversionMode === "native"
                 ? "border-primary/60 bg-primary/10 ring-1 ring-inset ring-primary/20"
-                : "bg-muted/30 hover:bg-muted/50",
+                : "border-border bg-muted/30 ring-0 hover:bg-muted/50",
             )}
           >
             <RadioGroupItem id="convert-native" value="native" className="mt-0.5" />

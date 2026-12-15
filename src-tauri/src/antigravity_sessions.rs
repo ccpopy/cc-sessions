@@ -588,7 +588,7 @@ fn resolve_session_store(default_store: &str, record: &SummaryRecord) -> &'stati
 
 fn subagent_fallback_title(agent_name: &str, first_system_message: &str) -> Option<String> {
     let name = agent_name.trim();
-    let brief = first_meaningful_line(first_system_message);
+    let brief = extract_system_message_brief(first_system_message);
     match (name.is_empty(), brief.is_empty()) {
         (false, false) => Some(truncate_title(&format!("{name}: {brief}"))),
         (false, true) => Some(truncate_title(name)),
@@ -597,23 +597,114 @@ fn subagent_fallback_title(agent_name: &str, first_system_message: &str) -> Opti
     }
 }
 
-fn first_meaningful_line(text: &str) -> String {
-    for raw in text.lines() {
-        let trimmed = raw.trim();
+fn is_xml_wrapper_line(trimmed: &str) -> bool {
+    trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.contains(' ')
+}
+
+fn is_horizontal_rule_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '=' | '*' | '_'))
+}
+
+fn strip_system_message_tags(text: &str) -> &str {
+    let mut s = text.trim();
+    loop {
+        let next = s
+            .strip_prefix("<SYSTEM_MESSAGE>")
+            .or_else(|| s.strip_prefix("</SYSTEM_MESSAGE>"))
+            .or_else(|| s.strip_prefix("<system_message>"))
+            .or_else(|| s.strip_prefix("</system_message>"))
+            .map(str::trim_start)
+            .unwrap_or(s);
+        let next = next
+            .strip_suffix("</SYSTEM_MESSAGE>")
+            .or_else(|| next.strip_suffix("<SYSTEM_MESSAGE>"))
+            .or_else(|| next.strip_suffix("</system_message>"))
+            .or_else(|| next.strip_suffix("<system_message>"))
+            .map(str::trim_end)
+            .unwrap_or(next);
+        if next.len() == s.len() {
+            return next;
+        }
+        s = next;
+    }
+}
+
+fn strip_leading_mention(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix('@') else {
+        return text;
+    };
+    let Some((handle, after)) = rest.split_once(char::is_whitespace) else {
+        return text;
+    };
+    let after = after.trim_start();
+    if !handle.is_empty() && !after.is_empty() {
+        after
+    } else {
+        text
+    }
+}
+
+/// 从 `SYSTEM_MESSAGE` 原文中剥离系统样板声明、XML 标签、`[Message] ... content=` 信封
+/// 以及纯 `[swarm]`/`[board]`/`[monitor]` 唤醒前缀，返回第一条有意义的任务摘要行。
+fn extract_system_message_brief(raw: &str) -> String {
+    let mut candidates: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_xml_wrapper_line(trimmed) || is_horizontal_rule_line(trimmed) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("the following is a <system_message>")
+            || lower.starts_with("the following is a system_message")
+        {
+            continue;
+        }
+        let stripped = strip_system_message_tags(trimmed);
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with("[Message]") {
+            if let Some((_, after)) = stripped.split_once(" content=") {
+                let body = strip_system_message_tags(after.trim());
+                if !body.is_empty() {
+                    candidates.push(body);
+                }
+                continue;
+            }
+        }
+        candidates.push(stripped);
+    }
+
+    for candidate in candidates {
+        let trimmed = candidate.trim();
         if trimmed.is_empty() {
             continue;
         }
-        // Skip pure XML wrapper tags or markdown horizontal rules
-        if (trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.contains(' '))
-            || trimmed
-                .chars()
-                .all(|ch| matches!(ch, '-' | '=' | '*' | '_'))
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("[swarm]")
+            || lower.starts_with("[board]")
+            || lower.starts_with("[monitor]")
         {
+            continue;
+        }
+        let trimmed = if lower.starts_with("you have just started. your assignment") {
+            match trimmed.split_once(':') {
+                Some((_, rest)) => rest.trim(),
+                None => continue,
+            }
+        } else {
+            trimmed
+        };
+        if trimmed.is_empty() {
             continue;
         }
         let cleaned = trimmed
             .trim_start_matches(|ch: char| matches!(ch, '#' | '-' | '*' | '>' | ' '))
             .trim();
+        let cleaned = strip_leading_mention(cleaned).trim();
         if !cleaned.is_empty() {
             return cleaned.to_string();
         }
@@ -859,9 +950,9 @@ fn scan_transcript_file(path: &Path, full: bool) -> AppResult<TranscriptMeta> {
                     }
                     "SYSTEM_MESSAGE" if meta.first_system_message.is_empty() => {
                         if let Some(content) = obj.get("content").and_then(Value::as_str) {
-                            let trimmed_sys = content.trim();
-                            if !trimmed_sys.is_empty() {
-                                meta.first_system_message = trimmed_sys.chars().take(512).collect();
+                            let brief = extract_system_message_brief(content);
+                            if !brief.is_empty() {
+                                meta.first_system_message = brief.chars().take(512).collect();
                             }
                         }
                     }
@@ -2976,6 +3067,125 @@ mod tests {
         assert_eq!(sub.title, "browser: Verify mobile drawer layout");
         assert_eq!(sub.resume_command, "");
         assert!(sub.updated_at > 0);
+    }
+
+    #[test]
+    fn cleans_system_message_boilerplate_and_swarm_prefixes_for_subagent_titles() {
+        let tmp = TestDir::new("subagent-boilerplate-cleanup");
+        let cli_dir = tmp.path().join("empty-cli");
+        let app_dir = tmp.path().join("antigravity");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let parent_id = "10101010-1010-1010-1010-101010101010";
+        let swarm_worker_id = "20202020-2020-2020-2020-202020202020";
+        let browser_worker_id = "30303030-3030-3030-3030-303030303030";
+        let ping_only_id = "40404040-4040-4040-4040-404040404040";
+
+        write_transcript(
+            &app_dir,
+            parent_id,
+            &[json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-15T02:00:00Z",
+                "content": "主会话任务"
+            })],
+            false,
+        );
+        // Swarm worker: line 0 is pure [swarm] ping, line 1 carries the real assignment brief
+        write_transcript(
+            &app_dir,
+            swarm_worker_id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-15T02:01:55Z",
+                    "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T02:01:55Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #25\n</SYSTEM_MESSAGE>"
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-15T02:01:55Z",
+                    "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T02:01:55Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #25 for @integrator-verifier):\n\n@integrator-verifier 你是集成与全量验证负责人，请按顺序合入提交。\n</SYSTEM_MESSAGE>"
+                }),
+            ],
+            false,
+        );
+        // Regular subagent: direct [Message] ... content=<task>
+        write_transcript(
+            &app_dir,
+            browser_worker_id,
+            &[json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-15T03:01:30Z",
+                "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T03:01:30Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=Perform a thorough visual walkthrough of the WebUI\n</SYSTEM_MESSAGE>"
+            })],
+            false,
+        );
+        // Ping-only subagent: should fall back cleanly to agent_name without [swarm] noise
+        write_transcript(
+            &app_dir,
+            ping_only_id,
+            &[json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-15T03:02:00Z",
+                "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T03:02:00Z sender=system content=[swarm] new board message #9\n</SYSTEM_MESSAGE>"
+            })],
+            false,
+        );
+
+        let conn = Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                last_user_input_time DATETIME NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Main Session', '', 5, '2026-12-15 02:00:00+00:00', '', '[\"file:///tmp/p\"]', '', '', '', 'antigravity')",
+            [parent_id],
+        )
+        .unwrap();
+        for (id, agent) in [
+            (swarm_worker_id, "integrator-verifier"),
+            (browser_worker_id, "browser"),
+            (ping_only_id, "idle-worker"),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 3, '2026-12-15 03:05:00+00:00', '', '[\"file:///tmp/p\"]', ?2, ?3, '', 'antigravity')",
+                [id, parent_id, agent],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let list = list_sessions(&cli_dir, &app_dir).unwrap();
+        let swarm_item = list.iter().find(|s| s.id == swarm_worker_id).unwrap();
+        assert_eq!(
+            swarm_item.title,
+            "integrator-verifier: 你是集成与全量验证负责人，请按顺序合入提交。"
+        );
+        let browser_item = list.iter().find(|s| s.id == browser_worker_id).unwrap();
+        assert_eq!(
+            browser_item.title,
+            "browser: Perform a thorough visual walkthrough of the WebUI"
+        );
+        let ping_item = list.iter().find(|s| s.id == ping_only_id).unwrap();
+        assert_eq!(ping_item.title, "idle-worker");
     }
 
     #[test]
