@@ -14,7 +14,10 @@ mod state_store;
 pub(crate) use state_store::StateMutationReceipt;
 #[cfg(test)]
 pub(crate) use state_store::StateWriteConflictTestGuard;
-use state_store::{load_state, mutate_existing_state_with_receipt, validate_state_file_metadata};
+use state_store::{
+    global_state_sqlite_exists, load_state, mutate_existing_state_with_receipt,
+    validate_state_file_metadata,
+};
 #[cfg(test)]
 use state_store::{write_state_bytes_if_unchanged, StatePostCommitErrorTestGuard};
 
@@ -35,9 +38,15 @@ const LOCAL_PROJECTS: &str = "local-projects";
 const PROJECT_ORDER: &str = "project-order";
 const THREAD_ASSIGNMENTS: &str = "thread-project-assignments";
 const PROJECTLESS_THREADS: &str = "projectless-thread-ids";
+const THREAD_MEMBERSHIP_HOST_IDS: &str = "thread-project-membership-host-ids";
+const PINNED_THREADS: &str = "pinned-thread-ids";
+const SIDEBAR_PROJECT_THREAD_ORDERS: &str = "sidebar-project-thread-orders";
 
 /// Whether this Codex home has Desktop-owned state that would be mutated by these workflows.
 pub(crate) fn desktop_state_initialized(codex: &Path) -> AppResult<bool> {
+    if global_state_sqlite_exists(codex)? {
+        return Ok(true);
+    }
     let state_path = paths::codex_global_state_json_path(codex);
     match fs::symlink_metadata(&state_path) {
         Ok(metadata) => {
@@ -71,6 +80,15 @@ pub(crate) fn clear_deleted_thread_cache_rows(
     thread_ids: &[String],
 ) -> AppResult<()> {
     desktop_thread_state::clear_deleted_thread_rows(codex, thread_ids)
+}
+
+/// Update `local_thread_catalog.cwd` in Desktop's SQLite store after a cwd move.
+pub(crate) fn sync_moved_thread_catalog_cwd(
+    codex: &Path,
+    thread_ids: &[String],
+    new_cwd: &str,
+) -> AppResult<()> {
+    desktop_thread_state::sync_moved_thread_cwd(codex, thread_ids, new_cwd)
 }
 
 /// Validate the Desktop state that a delete/prune operation will later clean up, without writing.
@@ -385,26 +403,32 @@ fn should_preserve_thread_project_assignment(
     };
 
     // An official Desktop move may intentionally lead rollout/SQLite until the next Core turn.
-    if assignment.get("pendingCoreUpdate").and_then(Value::as_bool) == Some(true) {
-        return Ok(true);
-    }
-    if assignment.get("pendingCoreUpdate").and_then(Value::as_bool) != Some(false) {
-        return Ok(false);
+    // Newer Codex Desktop builds (2026-11+, `.codex-global-state.sqlite`) omit both
+    // `pendingCoreUpdate` and `cwd` for settled local assignments.
+    match assignment.get("pendingCoreUpdate") {
+        Some(Value::Bool(true)) => return Ok(true),
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => return Ok(false),
     }
 
     let Some(expected_cwd) = prepare_stored_path(core_cwd) else {
         return Ok(false);
     };
-    let Some(assigned_cwd) = assignment
-        .get("cwd")
-        .and_then(Value::as_str)
-        .and_then(prepare_stored_path)
-    else {
-        return Ok(false);
+    let effective_cwd = match assignment.get("cwd") {
+        None | Some(Value::Null) => expected_cwd,
+        Some(Value::String(raw)) => {
+            let Some(assigned_cwd) = prepare_stored_path(raw) else {
+                return Ok(false);
+            };
+            if normalize_path_for_compare(&assigned_cwd)
+                != normalize_path_for_compare(&expected_cwd)
+            {
+                return Ok(false);
+            }
+            assigned_cwd
+        }
+        Some(_) => return Ok(false),
     };
-    if normalize_path_for_compare(&assigned_cwd) != normalize_path_for_compare(&expected_cwd) {
-        return Ok(false);
-    }
 
     let Some(projects) = state.get(LOCAL_PROJECTS) else {
         return Ok(false);
@@ -427,7 +451,7 @@ fn should_preserve_thread_project_assignment(
     Ok(roots
         .iter()
         .filter_map(Value::as_str)
-        .any(|root| matching_root_len(&assigned_cwd, root).is_some()))
+        .any(|root| matching_root_len(&effective_cwd, root).is_some()))
 }
 
 /// Remove current-protocol per-thread Desktop project metadata after a thread is deleted.
@@ -478,6 +502,27 @@ fn clear_thread_project_state_fields(
     for thread_id in thread_ids {
         changed |= remove_object_member(state, THREAD_ASSIGNMENTS, thread_id)?;
         changed |= remove_string_from_array(state, PROJECTLESS_THREADS, thread_id)?;
+        if state
+            .get(THREAD_MEMBERSHIP_HOST_IDS)
+            .is_some_and(Value::is_object)
+        {
+            changed |= remove_object_member(state, THREAD_MEMBERSHIP_HOST_IDS, thread_id)?;
+        }
+        if state.get(PINNED_THREADS).is_some_and(Value::is_array) {
+            changed |= remove_string_from_array(state, PINNED_THREADS, thread_id)?;
+        }
+        if let Some(orders) = state
+            .get_mut(SIDEBAR_PROJECT_THREAD_ORDERS)
+            .and_then(Value::as_object_mut)
+        {
+            for entry in orders.values_mut() {
+                if let Some(ids) = entry.get_mut("threadIds").and_then(Value::as_array_mut) {
+                    let before = ids.len();
+                    ids.retain(|item| item.as_str() != Some(thread_id.as_str()));
+                    changed |= ids.len() != before;
+                }
+            }
+        }
     }
     Ok(changed)
 }
@@ -1919,5 +1964,204 @@ mod tests {
             normalize_path_for_compare("/Users/Alice/Repo"),
             normalize_path_for_compare("/users/alice/repo")
         );
+    }
+
+    #[test]
+    fn sqlite_global_state_supports_minimal_assignments_cas_compensation_and_cleanup(
+    ) -> AppResult<()> {
+        let codex = TestDir::new("sqlite-global-state")?;
+        let db_path = paths::codex_global_state_sqlite_path(&codex.0);
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE settings (
+                    scope TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (scope, key)
+                 ) WITHOUT ROWID;",
+            )?;
+            let projects = json!({
+                "proj-1": {
+                    "id": "proj-1",
+                    "name": "Repo",
+                    "rootPaths": [r"F:\work\repo"]
+                }
+            });
+            // Modern Desktop format: omits both `cwd` and `pendingCoreUpdate`.
+            let assignments = json!({
+                "thread-keep": {
+                    "projectKind": "local",
+                    "projectId": "proj-1"
+                },
+                "thread-del": {
+                    "projectKind": "local",
+                    "projectId": "proj-1"
+                }
+            });
+            conn.execute(
+                "INSERT INTO settings VALUES ('global', 'local-projects', ?1)",
+                [projects.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('global', 'thread-project-assignments', ?1)",
+                [assignments.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('global', 'thread-project-membership-host-ids', ?1)",
+                [json!({"thread-del": "local", "thread-keep": "local"}).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('global', 'pinned-thread-ids', ?1)",
+                [json!(["thread-del", "thread-keep"]).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('global', 'sidebar-project-thread-orders', ?1)",
+                [json!({"proj-1": {"threadIds": ["thread-del", "thread-keep"]}}).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('atom', 'unrelated-atom', '\"keep\"')",
+                [],
+            )?;
+        }
+
+        assert!(desktop_state_initialized(&codex.0)?);
+
+        // Minimal assignment without cwd/pendingCoreUpdate must be preserved untouched by missing-only sync.
+        assert!(!sync_missing_thread_project_assignment_records(
+            &codex.0,
+            &[("thread-keep".to_string(), r"F:\work\repo".to_string())]
+        )?);
+
+        // Assign a new thread and test CAS compensation receipt.
+        let receipt =
+            sync_thread_project_assignment_with_receipt(&codex.0, "thread-new", r"F:\work\repo")?
+                .expect("sqlite assignment receipt");
+        receipt.compensate()?;
+
+        let conn = rusqlite::Connection::open(&db_path)?;
+        let raw_after_undo: String = conn.query_row(
+            "SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'",
+            [],
+            |r| r.get(0),
+        )?;
+        let parsed_after_undo: Value = serde_json::from_str(&raw_after_undo)?;
+        assert!(parsed_after_undo.get("thread-new").is_none());
+        assert_eq!(parsed_after_undo["thread-keep"]["projectId"], "proj-1");
+        drop(conn);
+
+        // Concurrent write after receipt must block compensation.
+        let receipt2 =
+            sync_thread_project_assignment_with_receipt(&codex.0, "thread-new-2", r"F:\work\repo")?
+                .expect("second receipt");
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE settings SET value = ?1 WHERE scope='global' AND key='thread-project-assignments'",
+                [json!({"concurrent": {"projectKind": "local", "projectId": "proj-1"}}).to_string()],
+            )?;
+        }
+        assert!(receipt2.compensate().is_err());
+
+        // Clear deleted thread from sqlite global state and verify unrelated atom survives.
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE settings SET value = ?1 WHERE scope='global' AND key='thread-project-assignments'",
+                [json!({
+                    "thread-keep": {"projectKind": "local", "projectId": "proj-1"},
+                    "thread-del": {"projectKind": "local", "projectId": "proj-1"}
+                })
+                .to_string()],
+            )?;
+        }
+        assert!(clear_thread_project_state(&codex.0, "thread-del")?);
+        let conn = rusqlite::Connection::open(&db_path)?;
+        let assignments: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+            "SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'",
+            [],
+            |r| r.get(0),
+        )?)?;
+        assert!(assignments.get("thread-del").is_none());
+        assert!(assignments.get("thread-keep").is_some());
+        let hosts: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+            "SELECT value FROM settings WHERE scope='global' AND key='thread-project-membership-host-ids'",
+            [],
+            |r| r.get(0),
+        )?)?;
+        assert!(hosts.get("thread-del").is_none());
+        assert_eq!(hosts["thread-keep"], "local");
+        let pinned: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+            "SELECT value FROM settings WHERE scope='global' AND key='pinned-thread-ids'",
+            [],
+            |r| r.get(0),
+        )?)?;
+        assert_eq!(pinned, json!(["thread-keep"]));
+        let sidebar: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+            "SELECT value FROM settings WHERE scope='global' AND key='sidebar-project-thread-orders'",
+            [],
+            |r| r.get(0),
+        )?)?;
+        assert_eq!(sidebar["proj-1"]["threadIds"], json!(["thread-keep"]));
+        let atom: String = conn.query_row(
+            "SELECT value FROM settings WHERE scope='atom' AND key='unrelated-atom'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(atom, "\"keep\"");
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_prod_codex_db_clears_deleted_rows_and_syncs_moved_cwd() -> AppResult<()> {
+        let codex = TestDir::new("desktop-prod-codex-db")?;
+        let sqlite_dir = codex.0.join("sqlite");
+        fs::create_dir_all(&sqlite_dir)?;
+        let prod_db = sqlite_dir.join("codex.db");
+        {
+            let conn = rusqlite::Connection::open(&prod_db)?;
+            conn.execute_batch(
+                "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, cwd TEXT);
+                 CREATE TABLE automation_runs (thread_id TEXT PRIMARY KEY);
+                 CREATE TABLE active_chat_turns (thread_id TEXT);
+                 CREATE TABLE inbox_items (id TEXT PRIMARY KEY, thread_id TEXT);
+                 CREATE TABLE live_visualization_suggestions (thread_id TEXT);
+                 CREATE TABLE thread_timeline_ledger (host_id TEXT, thread_id TEXT, sequence INTEGER);
+                 INSERT INTO local_thread_catalog VALUES ('local', 't-move', 'F:\\old');
+                 INSERT INTO local_thread_catalog VALUES ('local', 't-del', 'F:\\old');
+                 INSERT INTO automation_runs VALUES ('t-del');
+                 INSERT INTO active_chat_turns VALUES ('t-del');
+                 INSERT INTO inbox_items VALUES ('i1', 't-del');
+                 INSERT INTO live_visualization_suggestions VALUES ('t-del');
+                 INSERT INTO thread_timeline_ledger VALUES ('local', 't-del', 1);",
+            )?;
+        }
+
+        sync_moved_thread_catalog_cwd(&codex.0, &["t-move".to_string()], r"F:\new")?;
+        clear_deleted_thread_cache_rows(&codex.0, &["t-del".to_string()])?;
+
+        let conn = rusqlite::Connection::open(&prod_db)?;
+        let moved_cwd: String = conn.query_row(
+            "SELECT cwd FROM local_thread_catalog WHERE thread_id='t-move'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(moved_cwd, r"F:\new");
+        for table in [
+            "local_thread_catalog",
+            "automation_runs",
+            "active_chat_turns",
+            "inbox_items",
+            "live_visualization_suggestions",
+            "thread_timeline_ledger",
+        ] {
+            let count: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE thread_id='t-del'"),
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 0, "stale row left in {table}");
+        }
+        Ok(())
     }
 }

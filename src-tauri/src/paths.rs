@@ -253,6 +253,14 @@ pub fn thread_history_db_path(codex: &Path) -> AppResult<PathBuf> {
     Ok(codex_sqlite_dir(codex)?.join("thread_history_1.sqlite"))
 }
 
+pub fn turn_metadata_db_path(codex: &Path) -> AppResult<PathBuf> {
+    Ok(codex_sqlite_dir(codex)?.join("turn_metadata_1.sqlite"))
+}
+
+pub fn codex_desktop_db_path(codex: &Path) -> PathBuf {
+    codex.join("sqlite").join("codex.db")
+}
+
 pub fn logs_db_path(codex: &Path) -> AppResult<PathBuf> {
     let config = read_codex_path_config(codex)?;
     let dir = match configured_path(codex, &config, "log_dir")? {
@@ -263,6 +271,238 @@ pub fn logs_db_path(codex: &Path) -> AppResult<PathBuf> {
 }
 
 const DUAL_SQLITE_PREFERENCE_MARGIN_SECS: i64 = 60;
+const CATALOG_SAMPLE_LIMIT: usize = 200;
+
+#[derive(Debug, Default)]
+struct StateDbFingerprint {
+    readable: bool,
+    backfill_status: Option<String>,
+    max_migration_version: Option<i64>,
+    max_updated_at_ms: Option<i64>,
+    threads_count: Option<u64>,
+}
+
+impl StateDbFingerprint {
+    fn is_stuck_running(&self) -> bool {
+        self.backfill_status.as_deref() == Some("running")
+    }
+
+    fn is_populated_not_running(&self) -> bool {
+        self.readable
+            && !self.is_stuck_running()
+            && (self.backfill_status.is_some()
+                || self.max_migration_version.is_some()
+                || self.threads_count.unwrap_or(0) > 0)
+    }
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let pragma = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+    let Ok(mut stmt) = conn.prepare(&pragma) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn probe_state_db_fingerprint(db_path: &Path) -> StateDbFingerprint {
+    let Ok(conn) = crate::state_db::open_ro_probe_at(db_path) else {
+        return StateDbFingerprint::default();
+    };
+    let mut fp = StateDbFingerprint {
+        readable: true,
+        ..StateDbFingerprint::default()
+    };
+
+    if sqlite_table_exists(&conn, "backfill_state") {
+        let cols = sqlite_table_columns(&conn, "backfill_state");
+        if cols.iter().any(|c| c == "status") {
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT CASE \
+                        WHEN EXISTS(SELECT 1 FROM backfill_state WHERE lower(trim(status)) = 'running') THEN 'running' \
+                        ELSE (SELECT lower(trim(status)) FROM backfill_state WHERE status IS NOT NULL LIMIT 1) \
+                     END",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok()
+                .flatten();
+            fp.backfill_status = status.filter(|s| !s.is_empty());
+        }
+    }
+
+    if sqlite_table_exists(&conn, "_sqlx_migrations") {
+        let cols = sqlite_table_columns(&conn, "_sqlx_migrations");
+        if cols.iter().any(|c| c == "version") {
+            let sql = if cols.iter().any(|c| c == "success") {
+                "SELECT MAX(version) FROM _sqlx_migrations WHERE success != 0"
+            } else {
+                "SELECT MAX(version) FROM _sqlx_migrations"
+            };
+            fp.max_migration_version = conn.query_row(sql, [], |row| row.get(0)).ok().flatten();
+        }
+    }
+
+    if sqlite_table_exists(&conn, "threads") {
+        let cols = sqlite_table_columns(&conn, "threads");
+        fp.threads_count = conn
+            .query_row("SELECT COUNT(*) FROM threads", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok()
+            .and_then(|n| u64::try_from(n).ok());
+
+        let has_ms = cols.iter().any(|c| c == "updated_at_ms");
+        let has_sec = cols.iter().any(|c| c == "updated_at");
+        let ts_sql = match (has_ms, has_sec) {
+            (true, true) => {
+                Some("SELECT MAX(COALESCE(updated_at_ms, updated_at * 1000)) FROM threads")
+            }
+            (true, false) => Some("SELECT MAX(updated_at_ms) FROM threads"),
+            (false, true) => Some("SELECT MAX(updated_at * 1000) FROM threads"),
+            (false, false) => None,
+        };
+        if let Some(sql) = ts_sql {
+            fp.max_updated_at_ms = conn.query_row(sql, [], |row| row.get(0)).ok().flatten();
+        }
+    }
+
+    fp
+}
+
+fn sample_desktop_catalog_local_ids(root: &Path) -> Vec<String> {
+    let catalog_db = codex_desktop_db_path(root);
+    if !catalog_db.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = crate::state_db::open_ro_probe_at(&catalog_db) else {
+        return Vec::new();
+    };
+    if !sqlite_table_exists(&conn, "local_thread_catalog") {
+        return Vec::new();
+    }
+    let cols = sqlite_table_columns(&conn, "local_thread_catalog");
+    if !cols.iter().any(|c| c == "thread_id") || !cols.iter().any(|c| c == "host_id") {
+        return Vec::new();
+    }
+    let sql = if cols.iter().any(|c| c == "source_updated_at") {
+        format!(
+            "SELECT thread_id FROM local_thread_catalog WHERE host_id = 'local' ORDER BY source_updated_at DESC LIMIT {CATALOG_SAMPLE_LIMIT}"
+        )
+    } else {
+        format!(
+            "SELECT thread_id FROM local_thread_catalog WHERE host_id = 'local' LIMIT {CATALOG_SAMPLE_LIMIT}"
+        )
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn count_catalog_id_hits(db_path: &Path, sample_ids: &[String]) -> usize {
+    if sample_ids.is_empty() {
+        return 0;
+    }
+    let Ok(conn) = crate::state_db::open_ro_probe_at(db_path) else {
+        return 0;
+    };
+    if !sqlite_table_exists(&conn, "threads") {
+        return 0;
+    }
+    let Ok(mut stmt) = conn.prepare("SELECT 1 FROM threads WHERE id = ?1 LIMIT 1") else {
+        return 0;
+    };
+    sample_ids
+        .iter()
+        .filter(|id| stmt.exists([id.as_str()]).unwrap_or(false))
+        .count()
+}
+
+fn resolve_dual_sqlite_candidate(
+    root: &Path,
+    root_db: &Path,
+    nested: &Path,
+    nested_db: &Path,
+) -> Option<(PathBuf, &'static str)> {
+    if is_wsl_unc_path(root) {
+        return None;
+    }
+
+    let root_fp = probe_state_db_fingerprint(root_db);
+    let nested_fp = probe_state_db_fingerprint(nested_db);
+
+    // 1. 优先避开 backfill_state 卡在 running 的残缺库。
+    if root_fp.is_stuck_running() && nested_fp.is_populated_not_running() {
+        return Some((nested.to_path_buf(), "auto_nested"));
+    }
+    if nested_fp.is_stuck_running() && root_fp.is_populated_not_running() {
+        return Some((root.to_path_buf(), "auto_default_root"));
+    }
+
+    // 2. 比较 _sqlx_migrations 最大版本号（如 64 vs 37），版本更高者胜出。
+    match (
+        root_fp.max_migration_version,
+        nested_fp.max_migration_version,
+    ) {
+        (Some(r), Some(n)) if r > n => return Some((root.to_path_buf(), "auto_default_root")),
+        (Some(r), Some(n)) if n > r => return Some((nested.to_path_buf(), "auto_nested")),
+        (Some(r), None) if r > 0 => return Some((root.to_path_buf(), "auto_default_root")),
+        (None, Some(n)) if n > 0 => return Some((nested.to_path_buf(), "auto_nested")),
+        _ => {}
+    }
+
+    // 3. 比较 threads 活跃时间戳 MAX(COALESCE(updated_at_ms, updated_at * 1000))。
+    let margin_ms = DUAL_SQLITE_PREFERENCE_MARGIN_SECS * 1000;
+    match (root_fp.max_updated_at_ms, nested_fp.max_updated_at_ms) {
+        (Some(r), Some(n)) if r >= n.saturating_add(margin_ms) => {
+            return Some((root.to_path_buf(), "auto_default_root"));
+        }
+        (Some(r), Some(n)) if n >= r.saturating_add(margin_ms) => {
+            return Some((nested.to_path_buf(), "auto_nested"));
+        }
+        (Some(r), None) if r > 0 => return Some((root.to_path_buf(), "auto_default_root")),
+        (None, Some(n)) if n > 0 => return Some((nested.to_path_buf(), "auto_nested")),
+        _ => {}
+    }
+
+    // 4. 若 sqlite/codex.db 存在，抽样比对 local_thread_catalog(host_id='local') 命中率。
+    let sample_ids = sample_desktop_catalog_local_ids(root);
+    if !sample_ids.is_empty() {
+        let root_hits = count_catalog_id_hits(root_db, &sample_ids);
+        let nested_hits = count_catalog_id_hits(nested_db, &sample_ids);
+        if root_hits > nested_hits {
+            return Some((root.to_path_buf(), "auto_default_root"));
+        }
+        if nested_hits > root_hits {
+            return Some((nested.to_path_buf(), "auto_nested"));
+        }
+    }
+
+    // 5. 最后保留 v0.7.7 的 60 秒 mtime 启发式回退（仅当根目录明显更新时自动选根库）。
+    let root_mtime = sqlite_effective_mtime_secs(root_db).unwrap_or(0);
+    let nested_mtime = sqlite_effective_mtime_secs(nested_db).unwrap_or(0);
+    if root_mtime >= nested_mtime.saturating_add(DUAL_SQLITE_PREFERENCE_MARGIN_SECS) {
+        return Some((root.to_path_buf(), "auto_default_root"));
+    }
+
+    None
+}
 
 static CODEX_SQLITE_OVERRIDES: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
 
@@ -404,12 +644,10 @@ fn resolve_codex_sqlite_dir_detailed(
 
     match (root_exists, nested_exists) {
         (true, true) => {
-            let root_mtime = sqlite_effective_mtime_secs(&root_db).unwrap_or(0);
-            let nested_mtime = sqlite_effective_mtime_secs(&nested_db).unwrap_or(0);
-            if !is_wsl_unc_path(&root)
-                && root_mtime >= nested_mtime.saturating_add(DUAL_SQLITE_PREFERENCE_MARGIN_SECS)
+            if let Some((chosen, source)) =
+                resolve_dual_sqlite_candidate(&root, &root_db, &nested, &nested_db)
             {
-                Ok((root, "auto_default_root", true))
+                Ok((chosen, source, true))
             } else {
                 Err(AppError::InvalidCodexDir(format!(
                     "同时找到 {} 和 {}，无法确定当前 Codex 使用的数据库。请在 CC Sessions 设置中直接选择数据库，或核实后在 config.toml 中设置 sqlite_home；不要移动数据库或把 --codex-dir 指向 sqlite 子目录。",
@@ -620,6 +858,11 @@ pub fn config_toml_path(codex: &Path) -> PathBuf {
 /// 官方 App 的左侧项目列表不会把会话移动到目标项目。
 pub fn codex_global_state_json_path(codex: &Path) -> PathBuf {
     codex.join(".codex-global-state.json")
+}
+
+/// 新版 Codex Desktop（2026-11 起）使用的 SQLite 全局状态库（`settings(scope, key, value)`）。
+pub fn codex_global_state_sqlite_path(codex: &Path) -> PathBuf {
+    codex.join(".codex-global-state.sqlite")
 }
 
 /// manager 自己维护的家族树元数据文件（Codex 原生不感知）。
@@ -1019,6 +1262,174 @@ mod tests {
         assert!(ambiguous.dual_detected);
         assert!(ambiguous.active_dir.is_none());
         assert_eq!(ambiguous.candidates.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn dual_db_content_fingerprints_resolve_by_priority_without_touching_shm_or_mtime(
+    ) -> AppResult<()> {
+        use rusqlite::Connection;
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::now();
+        let stale = now - Duration::from_secs(7200);
+        let set_mtime = |path: &Path, time: SystemTime| -> AppResult<()> {
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_times(FileTimes::new().set_modified(time))?;
+            Ok(())
+        };
+
+        // 1) Migration version 64 vs 37 beats stale file mtime AND never creates/touches -shm.
+        {
+            let f = SqliteFixture::new();
+            let root_db = f.0.join("state_5.sqlite");
+            let nested_db = f.0.join("sqlite/state_5.sqlite");
+            {
+                let c = Connection::open(&root_db)?;
+                c.execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (64, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER, updated_at_ms INTEGER);
+                     INSERT INTO threads VALUES ('t-root', 1797242000, 1797242000000);",
+                )?;
+            }
+            {
+                let c = Connection::open(&nested_db)?;
+                c.execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (37, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER, updated_at_ms INTEGER);
+                     INSERT INTO threads VALUES ('t-old', 1781674000, 1781674000000);",
+                )?;
+            }
+            // Deliberately make nested DB file mtime NEWER than root to verify content wins over mtime.
+            set_mtime(&root_db, stale)?;
+            set_mtime(&nested_db, now)?;
+            let nested_shm = PathBuf::from(format!("{}-shm", nested_db.to_string_lossy()));
+            let _ = std::fs::remove_file(&nested_shm);
+            let root_mtime_before = std::fs::metadata(&root_db)?.modified()?;
+            let nested_mtime_before = std::fs::metadata(&nested_db)?.modified()?;
+
+            let (chosen, source, dual) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+            assert_eq!(chosen, f.0);
+            assert_eq!(source, "auto_default_root");
+            assert!(dual);
+
+            let status = inspect_codex_sqlite_status_with_env(&f.0, None, None)?;
+            assert!(!status.ambiguous);
+            assert_eq!(status.source, "auto_default_root");
+
+            assert!(
+                !nested_shm.exists(),
+                "read-only probe must never create -shm on stale nested WAL db"
+            );
+            assert_eq!(std::fs::metadata(&root_db)?.modified()?, root_mtime_before);
+            assert_eq!(
+                std::fs::metadata(&nested_db)?.modified()?,
+                nested_mtime_before
+            );
+        }
+
+        // 2) Stuck backfill_state='running' loses to completed DB even with higher migration/mtime.
+        {
+            let f = SqliteFixture::new();
+            let root_db = f.0.join("state_5.sqlite");
+            let nested_db = f.0.join("sqlite/state_5.sqlite");
+            {
+                let c = Connection::open(&root_db)?;
+                c.execute_batch(
+                    "CREATE TABLE backfill_state (id INTEGER PRIMARY KEY, status TEXT);
+                     INSERT INTO backfill_state VALUES (1, 'running');
+                     CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (64, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY);",
+                )?;
+            }
+            {
+                let c = Connection::open(&nested_db)?;
+                c.execute_batch(
+                    "CREATE TABLE backfill_state (id INTEGER PRIMARY KEY, status TEXT);
+                     INSERT INTO backfill_state VALUES (1, 'complete');
+                     CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (37, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY);
+                     INSERT INTO threads VALUES ('t-nested');",
+                )?;
+            }
+            let (chosen, source, dual) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+            assert_eq!(chosen, f.0.join("sqlite"));
+            assert_eq!(source, "auto_nested");
+            assert!(dual);
+        }
+
+        // 3) Same migration version: newer MAX(COALESCE(updated_at_ms, updated_at * 1000)) wins.
+        {
+            let f = SqliteFixture::new();
+            let root_db = f.0.join("state_5.sqlite");
+            let nested_db = f.0.join("sqlite/state_5.sqlite");
+            for (db, updated_ms) in [
+                (&root_db, 1_790_000_000_000i64),
+                (&nested_db, 1_795_000_000_000i64),
+            ] {
+                let c = Connection::open(db)?;
+                c.execute_batch(&format!(
+                    "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (64, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER, updated_at_ms INTEGER);
+                     INSERT INTO threads VALUES ('t1', 0, {updated_ms});"
+                ))?;
+            }
+            set_mtime(&nested_db, stale)?;
+            set_mtime(&root_db, now)?;
+            let (chosen, source, _) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+            assert_eq!(chosen, f.0.join("sqlite"));
+            assert_eq!(source, "auto_nested");
+        }
+
+        // 4) Equal migration & timestamp: sqlite/codex.db local_thread_catalog hit rate breaks tie.
+        {
+            let f = SqliteFixture::new();
+            let root_db = f.0.join("state_5.sqlite");
+            let nested_db = f.0.join("sqlite/state_5.sqlite");
+            let catalog_db = f.0.join("sqlite/codex.db");
+            for (db, tid) in [(&root_db, "active-1"), (&nested_db, "old-1")] {
+                let c = Connection::open(db)?;
+                c.execute_batch(&format!(
+                    "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (64, 1);
+                     CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at_ms INTEGER);
+                     INSERT INTO threads VALUES ('{tid}', 1795000000000);"
+                ))?;
+            }
+            {
+                let c = Connection::open(&catalog_db)?;
+                c.execute_batch(
+                    "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, source_updated_at REAL);
+                     INSERT INTO local_thread_catalog VALUES ('local', 'active-1', 1795000000.0);",
+                )?;
+            }
+            set_mtime(&root_db, stale)?;
+            set_mtime(&nested_db, now)?;
+            let (chosen, source, _) = resolve_codex_sqlite_dir_detailed(&f.0, None, None)?;
+            assert_eq!(chosen, f.0);
+            assert_eq!(source, "auto_default_root");
+        }
+
+        // 5) WSL UNC paths remain strictly fail-closed in auto mode.
+        let wsl_root = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\.codex");
+        assert!(resolve_dual_sqlite_candidate(
+            wsl_root,
+            &wsl_root.join("state_5.sqlite"),
+            &wsl_root.join("sqlite"),
+            &wsl_root.join("sqlite/state_5.sqlite"),
+        )
+        .is_none());
 
         Ok(())
     }

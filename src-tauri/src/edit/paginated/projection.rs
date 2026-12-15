@@ -99,6 +99,8 @@ pub(in crate::edit) struct HistoryImage {
     pub summary: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<ProjectionIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalidated_turn_ids: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::edit) struct HistoryChange {
@@ -238,7 +240,57 @@ pub(in crate::edit) fn open(path: &Path, write: bool) -> AppResult<Connection> {
         conn.execute("ATTACH DATABASE ?1 AS core_state", [uri.as_str()])?;
         conn.prepare("SELECT id,title,first_user_message,preview FROM core_state.threads LIMIT 0")?;
     }
+    if write {
+        attach_turn_metadata_if_present(&conn, path)?;
+    }
     Ok(conn)
+}
+
+fn attach_turn_metadata_if_present(conn: &Connection, history_db_path: &Path) -> AppResult<()> {
+    let Some(parent) = history_db_path.parent() else {
+        return Ok(());
+    };
+    let turn_meta = parent.join("turn_metadata_1.sqlite");
+    let metadata = match fs::symlink_metadata(&turn_meta) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
+        return Ok(());
+    }
+    let clean = PathBuf::from(paths::strip_verbatim(
+        &turn_meta.canonicalize()?.to_string_lossy(),
+    ));
+    let Ok(mut uri) = url::Url::from_file_path(&clean) else {
+        return Ok(());
+    };
+    uri.query_pairs_mut().append_pair("mode", "rw");
+    conn.execute("ATTACH DATABASE ?1 AS turn_metadata", [uri.as_str()])?;
+    let has_turns: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_metadata.sqlite_schema WHERE type='table' AND name='turns')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_turns
+        || conn
+            .prepare("SELECT id, rollout, turn_id FROM turn_metadata.turns LIMIT 0")
+            .is_err()
+    {
+        let _ = conn.execute("DETACH DATABASE turn_metadata", []);
+    }
+    Ok(())
+}
+
+fn turn_metadata_attached(conn: &Connection) -> AppResult<bool> {
+    Ok(conn
+        .prepare("PRAGMA database_list")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == "turn_metadata"))
 }
 
 #[cfg(test)]
@@ -354,6 +406,7 @@ fn capture_rows(
         rows,
         summary,
         identity,
+        invalidated_turn_ids: Vec::new(),
     })
 }
 
@@ -400,6 +453,8 @@ pub(in crate::edit) fn prepare(
         fill_snapshot_columns(&open(&path(rollout)?, false)?, seed, &before_image)?;
     }
     let mut after_image = project(after, seed.as_ref().unwrap_or(&before_image))?;
+    after_image.invalidated_turn_ids = compute_invalidated_turn_ids(&before_image, &after_image);
+    rotate_items_revision_if_changed(&before_image, &mut after_image, &after.hash);
     // A suffix after revert/fork is not the first user message of the logical
     // thread. Never derive its Core title/preview from the suffix alone.
     let inherited = before
@@ -590,10 +645,134 @@ pub(super) fn project(loaded: &LoadedFile, seed: &HistoryImage) -> AppResult<His
     checkpoint["thread_id"] = Value::from(id);
     checkpoint["next_rollout_byte_offset"] = Value::from(offset);
     checkpoint["next_rollout_ordinal"] = Value::from(next);
+    if checkpoint
+        .get("items_revision_byte_offset")
+        .is_some_and(|v| !v.is_null())
+    {
+        checkpoint["items_revision_byte_offset"] = Value::from(offset);
+    }
     image
         .rows
         .insert("thread_history_projection_state".into(), vec![checkpoint]);
     Ok(image)
+}
+
+fn compute_invalidated_turn_ids(before: &HistoryImage, after: &HistoryImage) -> Vec<String> {
+    let mut before_turns: BTreeMap<&str, (&Value, Vec<&Value>)> = BTreeMap::new();
+    for turn in &before.rows["thread_turns"] {
+        if let Some(tid) = turn["turn_id"].as_str() {
+            before_turns.insert(tid, (turn, Vec::new()));
+        }
+    }
+    for item in &before.rows["thread_items"] {
+        if let Some(tid) = item["turn_id"].as_str() {
+            if let Some(entry) = before_turns.get_mut(tid) {
+                entry.1.push(item);
+            }
+        }
+    }
+
+    let mut after_turns: BTreeMap<&str, (&Value, Vec<&Value>)> = BTreeMap::new();
+    for turn in &after.rows["thread_turns"] {
+        if let Some(tid) = turn["turn_id"].as_str() {
+            after_turns.insert(tid, (turn, Vec::new()));
+        }
+    }
+    for item in &after.rows["thread_items"] {
+        if let Some(tid) = item["turn_id"].as_str() {
+            if let Some(entry) = after_turns.get_mut(tid) {
+                entry.1.push(item);
+            }
+        }
+    }
+
+    let mut all_turn_ids = BTreeSet::new();
+    all_turn_ids.extend(before_turns.keys().copied());
+    all_turn_ids.extend(after_turns.keys().copied());
+
+    all_turn_ids
+        .into_iter()
+        .filter(|tid| before_turns.get(tid) != after_turns.get(tid))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn rotate_items_revision_if_changed(
+    before: &HistoryImage,
+    after: &mut HistoryImage,
+    after_hash: &str,
+) {
+    if before.rows == after.rows {
+        return;
+    }
+    let before_rev = before
+        .rows
+        .get("thread_history_projection_state")
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("items_revision"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(checkpoint) = after
+        .rows
+        .get_mut("thread_history_projection_state")
+        .and_then(|rows| rows.first_mut())
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let next_offset = checkpoint
+        .get("next_rollout_byte_offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let next_ordinal = checkpoint
+        .get("next_rollout_ordinal")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if checkpoint.contains_key("items_revision") {
+        let thread_id = checkpoint
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut candidate =
+            derive_items_revision(thread_id, after_hash, next_offset, next_ordinal, "");
+        if before_rev.as_deref() == Some(candidate.as_str()) {
+            candidate =
+                derive_items_revision(thread_id, after_hash, next_offset, next_ordinal, ":rotated");
+        }
+        checkpoint.insert("items_revision".into(), Value::String(candidate));
+    }
+    if checkpoint.contains_key("items_revision_byte_offset") {
+        checkpoint.insert(
+            "items_revision_byte_offset".into(),
+            Value::from(next_offset),
+        );
+    }
+}
+
+fn derive_items_revision(
+    thread_id: &str,
+    after_hash: &str,
+    next_offset: u64,
+    next_ordinal: u64,
+    salt: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cc-sessions:items_revision:v1:");
+    hasher.update(thread_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(after_hash.as_bytes());
+    hasher.update(b":");
+    hasher.update(next_offset.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(next_ordinal.to_string().as_bytes());
+    hasher.update(salt.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02X}");
+    }
+    out
 }
 
 pub(in crate::edit) fn replace(conn: &Connection, id: &str, image: &HistoryImage) -> AppResult<()> {
@@ -651,6 +830,59 @@ pub(in crate::edit) fn replace(conn: &Connection, id: &str, image: &HistoryImage
         {
             return Err(unsupported("目标线程元数据已不存在"));
         }
+    }
+    if turn_metadata_attached(conn)? {
+        cleanup_turn_metadata_for_image(conn, id, image)?;
+    }
+    Ok(())
+}
+
+fn cleanup_turn_metadata_for_image(
+    conn: &Connection,
+    rollout_id: &str,
+    image: &HistoryImage,
+) -> AppResult<()> {
+    let surviving_turns: BTreeSet<&str> = image
+        .rows
+        .get("thread_turns")
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["turn_id"].as_str())
+        .collect();
+    let mut affected: BTreeSet<String> = image.invalidated_turn_ids.iter().cloned().collect();
+    {
+        let mut stmt =
+            conn.prepare("SELECT turn_id FROM turn_metadata.turns WHERE rollout = ?1")?;
+        let existing = stmt
+            .query_map([rollout_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for turn_id in existing {
+            if !surviving_turns.contains(turn_id.as_str()) {
+                affected.insert(turn_id);
+            }
+        }
+    }
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let has_facts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_metadata.sqlite_schema WHERE type='table' AND name='facts')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    for turn_id in affected {
+        if has_facts {
+            conn.execute(
+                "DELETE FROM turn_metadata.facts WHERE turn IN (SELECT id FROM turn_metadata.turns WHERE rollout = ?1 AND turn_id = ?2)",
+                rusqlite::params![rollout_id, &turn_id],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM turn_metadata.turns WHERE rollout = ?1 AND turn_id = ?2",
+            rusqlite::params![rollout_id, &turn_id],
+        )?;
     }
     Ok(())
 }

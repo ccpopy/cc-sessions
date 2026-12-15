@@ -93,12 +93,11 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
             .collect(),
     )?;
     let state = state_db::open(codex_dir)?;
-    // 是否挂载子代理关系表：存在时按删除单元同步清理关系边，避免残留孤儿边。
-    let spawn_edges_attached: bool = state.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='thread_spawn_edges')",
-        [],
-        |row| row.get(0),
-    )?;
+    // 是否挂载可选扩展表：存在时按删除单元同步清理，兼容旧版本 Codex schema。
+    let spawn_edges_attached = sqlite_table_exists(&state, "thread_spawn_edges")?;
+    let read_receipts_attached = sqlite_table_exists(&state, "thread_read_receipts")?;
+    let session_model_ids_attached = sqlite_table_exists(&state, "session_model_ids")?;
+    let thread_attachments_attached = sqlite_table_exists(&state, "thread_attachments")?;
     let transaction =
         rusqlite::Transaction::new_unchecked(&state, rusqlite::TransactionBehavior::Immediate)?;
     activity.ensure_unchanged()?;
@@ -172,6 +171,24 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
                 // 让孤儿诊断/清理仍能发现这些后代。批量删除后代时，其入边会随之删除。
                 transaction.execute(
                     "DELETE FROM thread_spawn_edges WHERE child_thread_id = ?1",
+                    [&prepared.id],
+                )?;
+            }
+            if read_receipts_attached {
+                transaction.execute(
+                    "DELETE FROM thread_read_receipts WHERE thread_id = ?1",
+                    [&prepared.id],
+                )?;
+            }
+            if session_model_ids_attached {
+                transaction.execute(
+                    "DELETE FROM session_model_ids WHERE session_id = ?1",
+                    [&prepared.id],
+                )?;
+            }
+            if thread_attachments_attached {
+                transaction.execute(
+                    "DELETE FROM thread_attachments WHERE thread_id = ?1",
                     [&prepared.id],
                 )?;
             }
@@ -263,6 +280,26 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
         }
     }
 
+    let mut all_history_thread_ids = Vec::new();
+    let mut seen_history_ids = HashSet::new();
+    for prepared in &preparations {
+        for hid in &prepared.history_thread_ids {
+            if seen_history_ids.insert(hid.clone()) {
+                all_history_thread_ids.push(hid.clone());
+            }
+        }
+    }
+
+    if let Err(error) =
+        clear_secondary_core_sqlite_stores(codex_dir, &unique_ids, &all_history_thread_ids)
+    {
+        let message = format!("会话主体已删除，但 Codex 附属状态库清理失败: {error}");
+        for outcome in &mut outcomes {
+            outcome.result.ok = false;
+            outcome.result.error = Some(message.clone());
+        }
+    }
+
     // Desktop's catalog and generated summaries live outside Core's state database. SQLite safely
     // coordinates this external writer even while Desktop is running, so clear these rows now.
     // Keep the cleanup after the compensated Core commit: a Core failure must never hide a thread
@@ -274,7 +311,13 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
         let message = format!("会话主体已删除，但 Codex Desktop 目录缓存清理失败: {error}");
         for outcome in &mut outcomes {
             outcome.result.ok = false;
-            outcome.result.error = Some(message.clone());
+            match outcome.result.error.as_mut() {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&message);
+                }
+                None => outcome.result.error = Some(message.clone()),
+            }
         }
     }
 
@@ -289,7 +332,7 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     Ok(outcomes)
 }
 
-fn rollout_filename_thread_id(path: &Path) -> Option<String> {
+pub(super) fn rollout_filename_thread_id(path: &Path) -> Option<String> {
     let stem = crate::rollout_io::plain_file_name(path)?.strip_suffix(".jsonl")?;
     let rest = stem.strip_prefix("rollout-")?;
     if rest.len() < 36 {
@@ -586,6 +629,144 @@ fn attach_logs_database_for_delete(
         )));
     }
     Ok(true)
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table_name: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table_name],
+        |row| row.get(0),
+    )?)
+}
+
+fn sqlite_column_exists(
+    conn: &rusqlite::Connection,
+    table_name: &str,
+    column_name: &str,
+) -> AppResult<bool> {
+    let pragma = format!("PRAGMA table_info({table_name})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_optional_core_sqlite(path: &Path) -> AppResult<Option<rusqlite::Connection>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
+        return Err(AppError::Path(format!(
+            "Codex 附属数据库不是普通文件: {}",
+            path.to_string_lossy()
+        )));
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(Some(conn))
+}
+
+/// 清理 Codex 0.172+ / 0.178+ 新增的附属 Core SQLite 数据库残留行。
+/// 每个库与每张表均按存在性条件执行，对旧版 Codex 完全无害。
+fn clear_secondary_core_sqlite_stores(
+    codex_dir: &Path,
+    thread_ids: &[String],
+    rollout_ids: &[String],
+) -> AppResult<()> {
+    let sqlite_dir = paths::codex_sqlite_dir(codex_dir)?;
+
+    // 1. turn_metadata_1.sqlite (turns / facts, keyed by rollout id)
+    if let Some(mut conn) = open_optional_core_sqlite(&sqlite_dir.join("turn_metadata_1.sqlite"))? {
+        if sqlite_table_exists(&conn, "turns")?
+            && sqlite_column_exists(&conn, "turns", "rollout")?
+            && sqlite_column_exists(&conn, "turns", "id")?
+        {
+            let has_facts = sqlite_table_exists(&conn, "facts")?
+                && sqlite_column_exists(&conn, "facts", "turn")?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for rollout_id in rollout_ids {
+                if has_facts {
+                    tx.execute(
+                        "DELETE FROM facts WHERE turn IN (SELECT id FROM turns WHERE rollout = ?1)",
+                        [rollout_id],
+                    )?;
+                }
+                tx.execute("DELETE FROM turns WHERE rollout = ?1", [rollout_id])?;
+            }
+            tx.commit()?;
+        }
+    }
+
+    // 2. memories_1.sqlite & memories_v2_1.sqlite (stage1_outputs / jobs)
+    for db_name in ["memories_1.sqlite", "memories_v2_1.sqlite"] {
+        delete_rows_in_optional_core_db(
+            &sqlite_dir.join(db_name),
+            &[("stage1_outputs", "thread_id"), ("jobs", "job_key")],
+            thread_ids,
+        )?;
+    }
+
+    // 3. queue_1.sqlite (queued_items / queued_thread_revisions)
+    delete_rows_in_optional_core_db(
+        &sqlite_dir.join("queue_1.sqlite"),
+        &[
+            ("queued_items", "thread_id"),
+            ("queued_thread_revisions", "thread_id"),
+        ],
+        thread_ids,
+    )?;
+
+    // 4. goals_1.sqlite (thread_goal_continuation_deferrals / thread_goals)
+    delete_rows_in_optional_core_db(
+        &sqlite_dir.join("goals_1.sqlite"),
+        &[
+            ("thread_goal_continuation_deferrals", "thread_id"),
+            ("thread_goals", "thread_id"),
+        ],
+        thread_ids,
+    )?;
+
+    Ok(())
+}
+
+fn delete_rows_in_optional_core_db(
+    db_path: &Path,
+    targets: &[(&str, &str)],
+    ids: &[String],
+) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let Some(mut conn) = open_optional_core_sqlite(db_path)? else {
+        return Ok(());
+    };
+    let mut existing = Vec::new();
+    for &(table, col) in targets {
+        if sqlite_table_exists(&conn, table)? && sqlite_column_exists(&conn, table, col)? {
+            existing.push((table, col));
+        }
+    }
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (table, col) in existing {
+        let sql = format!("DELETE FROM {table} WHERE {col} = ?1");
+        for id in ids {
+            tx.execute(&sql, [id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn cleanup_empty_rollout_ancestors_best_effort(codex_dir: &Path, rollout: &Path) {

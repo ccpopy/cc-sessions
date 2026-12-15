@@ -1,4 +1,6 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(not(windows))]
+use std::ffi::OsString;
 #[cfg(not(windows))]
 use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
@@ -365,15 +367,18 @@ fn parse_thread_result(result: &Value, method: &str) -> AppResult<ForkedThread> 
 }
 
 fn resolve_codex_executable(search_path: Option<&OsStr>) -> PathBuf {
-    let executable_name = if cfg!(windows) {
-        OsString::from("codex.exe")
+    let candidates: &[&str] = if cfg!(windows) {
+        &["codex.exe", "codex.cmd"]
     } else {
-        OsString::from("codex")
+        &["codex"]
     };
     if let Some(path) = search_path.and_then(|paths| {
-        std::env::split_paths(paths)
-            .map(|directory| directory.join(&executable_name))
-            .find(|candidate| candidate.is_file())
+        std::env::split_paths(paths).find_map(|directory| {
+            candidates
+                .iter()
+                .map(|name| directory.join(name))
+                .find(|candidate| candidate.is_file())
+        })
     }) {
         return path;
     }
@@ -381,7 +386,7 @@ fn resolve_codex_executable(search_path: Option<&OsStr>) -> PathBuf {
     if let Some(path) = windows_desktop_codex_executable() {
         return path;
     }
-    PathBuf::from(executable_name)
+    PathBuf::from(candidates[0])
 }
 
 #[cfg(not(windows))]
@@ -869,6 +874,35 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             ))
         );
         assert_eq!(fork.model_provider.as_deref(), Some("custom"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_lookup_supports_codex_cmd_and_prefers_codex_exe() -> AppResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-codex-cmd-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let cmd_only = root.join("cmd-only");
+        let both = root.join("both");
+        std::fs::create_dir_all(&cmd_only)?;
+        std::fs::create_dir_all(&both)?;
+
+        let cmd_path = cmd_only.join("codex.cmd");
+        std::fs::write(&cmd_path, "@echo off\r\n")?;
+        assert_eq!(
+            resolve_codex_executable(Some(cmd_only.as_os_str())),
+            cmd_path
+        );
+
+        let exe_path = both.join("codex.exe");
+        std::fs::write(&exe_path, b"")?;
+        std::fs::write(both.join("codex.cmd"), "@echo off\r\n")?;
+        assert_eq!(resolve_codex_executable(Some(both.as_os_str())), exe_path);
+
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

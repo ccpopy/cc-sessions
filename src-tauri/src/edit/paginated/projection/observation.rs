@@ -223,15 +223,7 @@ fn observe_snapshot(
         {
             return Err(failure(status.clone(), "identity_pending", "NATIVE_TIMESTAMP_FILTERED", "该项缺少原生投影需要的有效时间戳；原生读取会跳过此记录，需核对日志来源，未自动重建投影"));
         }
-        if !matches!(
-            item.item_type.as_str(),
-            "UserMessage"
-                | "AgentMessage"
-                | "Reasoning"
-                | "CommandExecution"
-                | "McpToolCall"
-                | "FileChange"
-        ) {
+        if !is_supported_item_type(item.item_type.as_str()) {
             return Err(failure(status.clone(), "identity_pending", "NATIVE_ITEM_PARSE_UNVERIFIED", "该 item 类型的原生解析/过滤规则尚未核实；请在隔离副本用匹配版本读取，不能据此认定历史损坏"));
         }
         if !item.covered {

@@ -26,6 +26,28 @@ pub(super) fn is_paginated(loaded: &LoadedFile) -> bool {
         .any(|v| v["payload"]["history_mode"] == "paginated" || codex_ptype(v) == "item_completed")
 }
 
+pub(super) fn is_supported_item_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "UserMessage"
+            | "AgentMessage"
+            | "Reasoning"
+            | "CommandExecution"
+            | "McpToolCall"
+            | "FileChange"
+            | "WebSearch"
+            | "SubAgentActivity"
+            | "Plan"
+            | "ImageView"
+            | "ContextCompaction"
+            | "CollabAgentToolCall"
+            | "DynamicToolCall"
+            | "ImageGeneration"
+            | "Sleep"
+            | "Extension"
+    )
+}
+
 fn unsupported(message: impl Into<String>) -> AppError {
     AppError::Other(format!("[EDIT_UNSUPPORTED] {}", message.into()))
 }
@@ -267,16 +289,7 @@ pub(super) fn diagnostics(
                 );
             }
             if let Some(other) = h.items.iter().find(|other| {
-                other.key.turn == item.key.turn
-                    && !matches!(
-                        other.kind.as_str(),
-                        "UserMessage"
-                            | "AgentMessage"
-                            | "Reasoning"
-                            | "CommandExecution"
-                            | "McpToolCall"
-                            | "FileChange"
-                    )
+                other.key.turn == item.key.turn && !is_supported_item_type(other.kind.as_str())
             }) {
                 restrict(
                     &mut detail.operations.delete_turn,
@@ -399,7 +412,7 @@ fn check_scope(path: &Path, loaded: &LoadedFile, selected: &BTreeSet<usize>) -> 
                 "session_meta" | "turn_context" | "token_usage_record" | "world_state"
                 | "compacted" | "retained_context" => true,
                 "response_item" => {
-                    matches!(codex_ptype(v), "message" | "reasoning")
+                    matches!(codex_ptype(v), "message" | "reasoning" | "additional_tools")
                         || CODEX_CALL_TYPES.contains(&codex_ptype(v))
                         || CODEX_CALL_OUTPUT_TYPES.contains(&codex_ptype(v))
                 }
@@ -426,17 +439,9 @@ fn check_scope(path: &Path, loaded: &LoadedFile, selected: &BTreeSet<usize>) -> 
             }
             if codex_ptype(v) == "item_completed"
                 && selected.contains(&i)
-                && !matches!(
-                    v["payload"]["item"]["type"].as_str(),
-                    Some(
-                        "UserMessage"
-                            | "AgentMessage"
-                            | "Reasoning"
-                            | "CommandExecution"
-                            | "McpToolCall"
-                            | "FileChange"
-                    )
-                )
+                && !v["payload"]["item"]["type"]
+                    .as_str()
+                    .is_some_and(is_supported_item_type)
             {
                 return Err(unsupported(format!(
                     "受影响回合 {turn} 包含尚未适配的 item 类型 {}；需核对其上下文及关联状态",
@@ -925,3 +930,378 @@ fn final_agent<'a>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod codex_0178_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn temp_codex_home(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cc-paginated-0178-{label}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(root.join("sessions/2026/12/14")).unwrap();
+        root
+    }
+
+    #[test]
+    fn allows_additional_tools_and_new_item_completed_types_and_rotates_mig11_revision(
+    ) -> AppResult<()> {
+        let root = temp_codex_home("mig11-items-rev");
+        let thread_id = "01a273f9-74d5-7c13-b6b2-0b3f8482a241";
+        let rollout = root.join(format!(
+            "sessions/2026/12/14/rollout-2026-12-14T17-54-17-{thread_id}.jsonl"
+        ));
+
+        let records = vec![
+            json!({
+                "timestamp": "2026-12-14T09:54:17.000Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {"id": thread_id, "history_mode": "paginated", "cwd": r"F:\work"}
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:17.100Z",
+                "ordinal": 1,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "turn-untouched"}
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:17.200Z",
+                "ordinal": 2,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "first"}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "turn-untouched",
+                        "content_item_kinds": ["user.text"]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:17.300Z",
+                "ordinal": 3,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "turn_id": "turn-untouched",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "u-0",
+                        "content": [{"type": "text", "text": "first"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:17.400Z",
+                "ordinal": 4,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "turn-untouched",
+                    "last_agent_message": null
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:18.000Z",
+                "ordinal": 5,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "turn-1"}
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:18.100Z",
+                "ordinal": 6,
+                "type": "response_item",
+                "payload": {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": []
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:18.200Z",
+                "ordinal": 7,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "turn-1",
+                        "content_item_kinds": ["user.text"]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:18.300Z",
+                "ordinal": 8,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "u-1",
+                        "content": [{"type": "text", "text": "hello"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:19.000Z",
+                "ordinal": 9,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "WebSearch",
+                        "id": "ws-1",
+                        "query": "codex"
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:19.500Z",
+                "ordinal": 10,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "SubAgentActivity",
+                        "id": "sa-1",
+                        "kind": "started",
+                        "agent_path": "/root/helper"
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:20.000Z",
+                "ordinal": 11,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "id": "a-1",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "world"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"}
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:20.100Z",
+                "ordinal": 12,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "AgentMessage",
+                        "id": "a-1",
+                        "phase": "final_answer",
+                        "content": [{"type": "Text", "text": "world"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-14T09:54:21.000Z",
+                "ordinal": 13,
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "turn_id": "turn-1",
+                    "last_agent_message": "world"
+                }
+            }),
+        ];
+        let lines: Vec<String> = records
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect();
+        let body = format!("{}\n", lines.join("\n"));
+        fs::write(&rollout, &body)?;
+        let total_bytes = body.len() as i64;
+        let line_offsets = |count: usize| -> i64 {
+            lines
+                .iter()
+                .take(count)
+                .map(|line| (line.len() + 1) as i64)
+                .sum()
+        };
+        let untouched_start_offset = line_offsets(1);
+        let untouched_end_offset = line_offsets(5);
+        let turn1_start_offset = untouched_end_offset;
+
+        // Seed state_5.sqlite
+        {
+            let state = Connection::open(root.join("state_5.sqlite"))?;
+            state.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, first_user_message TEXT, preview TEXT);",
+            )?;
+            state.execute(
+                "INSERT INTO threads VALUES (?1, ?2, 'first', 'first', 'first')",
+                rusqlite::params![thread_id, rollout.to_string_lossy().as_ref()],
+            )?;
+        }
+
+        // Seed thread_history_1.sqlite with mig 11 columns (items_revision, items_revision_byte_offset)
+        {
+            let hist = Connection::open(root.join("thread_history_1.sqlite"))?;
+            hist.execute_batch(include_str!("paginated/schema_v6.sql"))?;
+            hist.execute_batch(
+                "ALTER TABLE thread_history_projection_state ADD COLUMN items_revision TEXT;
+                 ALTER TABLE thread_history_projection_state ADD COLUMN items_revision_byte_offset INTEGER;",
+            )?;
+            hist.execute(
+                "INSERT INTO thread_turns (thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,first_user_item_id,final_agent_item_id,rollout_byte_offset,rollout_end_ordinal,rollout_end_byte_offset)
+                 VALUES (?1,'turn-untouched',1,'completed',NULL,1,2,100,'u-0',NULL,?2,4,?3)",
+                rusqlite::params![thread_id, untouched_start_offset, untouched_end_offset],
+            )?;
+            hist.execute(
+                "INSERT INTO thread_turns (thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,first_user_item_id,final_agent_item_id,rollout_byte_offset,rollout_end_ordinal,rollout_end_byte_offset)
+                 VALUES (?1,'turn-1',5,'completed',NULL,1,2,1000,'u-1','a-1',?2,13,?3)",
+                rusqlite::params![thread_id, turn1_start_offset, total_bytes],
+            )?;
+            for (turn_id, item_id, ord, item_type, item_json) in [
+                (
+                    "turn-untouched",
+                    "u-0",
+                    3i64,
+                    "userMessage",
+                    json!({"type":"userMessage","id":"u-0","content":[{"type":"text","text":"first"}]}).to_string(),
+                ),
+                (
+                    "turn-1",
+                    "u-1",
+                    8i64,
+                    "userMessage",
+                    json!({"type":"userMessage","id":"u-1","content":[{"type":"text","text":"hello"}]}).to_string(),
+                ),
+                (
+                    "turn-1",
+                    "ws-1",
+                    9i64,
+                    "webSearch",
+                    json!({"type":"webSearch","id":"ws-1","query":"codex"}).to_string(),
+                ),
+                (
+                    "turn-1",
+                    "sa-1",
+                    10i64,
+                    "subAgentActivity",
+                    json!({"type":"subAgentActivity","id":"sa-1","kind":"started","agentPath":"/root/helper"}).to_string(),
+                ),
+                (
+                    "turn-1",
+                    "a-1",
+                    12i64,
+                    "agentMessage",
+                    json!({"type":"agentMessage","id":"a-1","text":"world","phase":"final_answer"}).to_string(),
+                ),
+            ] {
+                hist.execute(
+                    "INSERT INTO thread_items (thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal)
+                     VALUES (?1,?2,?3,?4,1000,?5,?6,?4)",
+                    rusqlite::params![thread_id, turn_id, item_id, ord, item_json, item_type],
+                )?;
+            }
+            hist.execute(
+                "INSERT INTO thread_history_projection_state (thread_id,next_rollout_byte_offset,next_rollout_ordinal,items_revision,items_revision_byte_offset)
+                 VALUES (?1,?2,14,'OLDREV00000000000000000000000001',?2)",
+                rusqlite::params![thread_id, total_bytes],
+            )?;
+        }
+
+        // Seed turn_metadata_1.sqlite with turn-1 (affected) and turn-untouched (preceding turn)
+        {
+            let tm = Connection::open(root.join("turn_metadata_1.sqlite"))?;
+            tm.execute_batch(
+                "CREATE TABLE turns (id INTEGER PRIMARY KEY, rollout TEXT NOT NULL, turn_id TEXT NOT NULL, position INTEGER NOT NULL, final_agent_ordinal INTEGER, UNIQUE(rollout, turn_id));
+                 CREATE TABLE facts (turn INTEGER NOT NULL, ordinal INTEGER NOT NULL, fact_index INTEGER NOT NULL, item_id TEXT, payload BLOB, PRIMARY KEY(turn, ordinal, fact_index));",
+            )?;
+            tm.execute(
+                "INSERT INTO turns (id, rollout, turn_id, position, final_agent_ordinal) VALUES (1, ?1, 'turn-1', 13, 12)",
+                [thread_id],
+            )?;
+            tm.execute(
+                "INSERT INTO turns (id, rollout, turn_id, position, final_agent_ordinal) VALUES (2, ?1, 'turn-untouched', 4, NULL)",
+                [thread_id],
+            )?;
+            tm.execute("INSERT INTO facts VALUES (1, 9, 0, 'ws-1', X'0102')", [])?;
+            tm.execute("INSERT INTO facts VALUES (2, 3, 0, 'u-0', X'0304')", [])?;
+        }
+
+        // Verify diagnostics allows editing/deleting even with additional_tools + WebSearch + SubAgentActivity
+        let before = from_lines(&lines, true);
+        let diags = diagnostics(&before)?;
+        assert!(diags.iter().all(|d| d.operations.delete_turn.supported));
+
+        // Edit the user message text in turn-1 (line index 8)
+        let changes = edit_changes(&rollout, &before, 8, "hello updated longer text", None)?;
+        assert!(!changes.is_empty());
+        let mut after_lines = lines.clone();
+        for ch in &changes {
+            if let Some(after) = &ch.after {
+                after_lines[ch.line_no] = after.clone();
+            }
+        }
+        let after = from_lines(&after_lines, true);
+        let history_change = projection::prepare(&rollout, &before, &after, None)?;
+
+        let checkpoint = &history_change.after.rows["thread_history_projection_state"][0];
+        let new_offset = checkpoint["next_rollout_byte_offset"].as_i64().unwrap();
+        let new_rev = checkpoint["items_revision"].as_str().unwrap();
+        assert_ne!(new_rev, "OLDREV00000000000000000000000001");
+        assert_eq!(new_rev.len(), 32);
+        assert_eq!(
+            checkpoint["items_revision_byte_offset"].as_i64(),
+            Some(new_offset)
+        );
+        assert!(history_change
+            .after
+            .invalidated_turn_ids
+            .contains(&"turn-1".to_string()));
+
+        // Apply replacement in DB and check turn_metadata_1.sqlite cleanup
+        let conn = history_change.begin(thread_id)?;
+        projection::replace(&conn, thread_id, &history_change.after)?;
+        conn.execute_batch("COMMIT")?;
+        drop(conn);
+
+        let tm = Connection::open(root.join("turn_metadata_1.sqlite"))?;
+        let remaining_turns: Vec<String> = tm
+            .prepare("SELECT turn_id FROM turns WHERE rollout = ?1 ORDER BY turn_id")?
+            .query_map([thread_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(remaining_turns, vec!["turn-untouched".to_string()]);
+        let remaining_facts: i64 =
+            tm.query_row("SELECT COUNT(*) FROM facts WHERE turn = 1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(remaining_facts, 0);
+        let kept_facts: i64 =
+            tm.query_row("SELECT COUNT(*) FROM facts WHERE turn = 2", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(kept_facts, 1);
+
+        // Verify post-edit observe() succeeds with rotated items_revision
+        fs::write(&rollout, format!("{}\n", after_lines.join("\n")))?;
+        let (_, status) = projection::observe(&rollout, &after)?;
+        assert_eq!(status.state, "ready");
+
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+}

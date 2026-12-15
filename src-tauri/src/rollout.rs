@@ -50,14 +50,34 @@ fn classify(index: usize, raw: Value) -> PreviewEvent {
             let role = match item["type"].as_str() {
                 Some("UserMessage") => "user",
                 Some("AgentMessage") => "assistant",
-                Some("CommandExecution" | "McpToolCall" | "FileChange") => "tool_call",
+                Some(
+                    "CommandExecution"
+                    | "McpToolCall"
+                    | "FileChange"
+                    | "WebSearch"
+                    | "ImageView"
+                    | "CollabAgentToolCall"
+                    | "DynamicToolCall"
+                    | "ImageGeneration"
+                    | "Extension",
+                ) => "tool_call",
+                Some("SubAgentActivity") => "subagent",
                 Some("Reasoning") => "reasoning",
+                Some("Plan" | "ContextCompaction" | "Sleep") => "meta",
                 _ => "other",
             };
             (
                 role.into(),
                 "item_completed".into(),
                 trim(&canonical_item_text(item), 120),
+            )
+        }
+        ("token_usage_record", _) => {
+            let total = token_total_from_value(&raw).unwrap_or(0);
+            (
+                "meta".into(),
+                "token_usage_record".into(),
+                format!("tokens: {}", total),
             )
         }
         ("event_msg", "task_complete") if raw["payload"]["error"]["message"].is_string() => (
@@ -448,9 +468,143 @@ fn canonical_item_text(item: &Value) -> String {
                     .collect::<Vec<_>>()
                     .join(" ")
             })
+            .or_else(|| item["command"].as_str().map(str::to_string))
             .unwrap_or_default(),
-        Some("McpToolCall") => "MCP 工具调用".into(),
+        Some("McpToolCall") => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+            match (server.is_empty(), tool.is_empty()) {
+                (false, false) => format!("MCP {server}.{tool}"),
+                (false, true) => format!("MCP {server}"),
+                (true, false) => format!("MCP {tool}"),
+                (true, true) => "MCP 工具调用".into(),
+            }
+        }
         Some("FileChange") => "文件修改".into(),
+        Some("WebSearch") => {
+            let query = item
+                .get("query")
+                .or_else(|| item.get("action").and_then(|a| a.get("query")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|q| !q.is_empty());
+            match query {
+                Some(q) => format!("网页搜索：{q}"),
+                None => "网页搜索".into(),
+            }
+        }
+        Some("SubAgentActivity") => {
+            let agent = item
+                .get("agent_path")
+                .or_else(|| item.get("agentPath"))
+                .and_then(Value::as_str)
+                .map(short_agent_name)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("子智能体");
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let activity = match kind {
+                "started" => "已启动".to_string(),
+                "interacted" => "有新活动".to_string(),
+                "interrupted" => "已中断".to_string(),
+                other => format!("活动：{other}"),
+            };
+            format!("{agent} {activity}")
+        }
+        Some("Plan") => {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| flatten_rich_content(item.get("content")));
+            if text.trim().is_empty() {
+                "计划".into()
+            } else {
+                text
+            }
+        }
+        Some("ImageView") => {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            match path {
+                Some(p) => format!("查看图片：{p}"),
+                None => "查看图片".into(),
+            }
+        }
+        Some("ContextCompaction") => "上下文压缩".into(),
+        Some("CollabAgentToolCall") => {
+            let tool = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            match tool {
+                Some(t) => format!("协作代理：{t}"),
+                None => "协作代理工具".into(),
+            }
+        }
+        Some("DynamicToolCall") => {
+            let ns = item.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+            match (ns.is_empty(), tool.is_empty()) {
+                (false, false) => format!("工具 {ns}.{tool}"),
+                (true, false) => format!("工具 {tool}"),
+                (false, true) => format!("工具 {ns}"),
+                (true, true) => "动态工具调用".into(),
+            }
+        }
+        Some("ImageGeneration") => {
+            let prompt = item
+                .get("revised_prompt")
+                .or_else(|| item.get("revisedPrompt"))
+                .or_else(|| item.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            match prompt {
+                Some(p) => format!("生成图片：{p}"),
+                None => "生成图片".into(),
+            }
+        }
+        Some("Sleep") => {
+            let ms = item
+                .get("duration_ms")
+                .or_else(|| item.get("durationMs"))
+                .and_then(Value::as_u64);
+            match ms {
+                Some(ms) if ms >= 1000 => format!("等待 {:.1}s", ms as f64 / 1000.0),
+                Some(ms) => format!("等待 {ms}ms"),
+                None => "等待".into(),
+            }
+        }
+        Some("Extension") => {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let query = item
+                .get("query")
+                .or_else(|| item.get("action").and_then(|a| a.get("query")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|q| !q.is_empty());
+            if kind == "web.search" {
+                match query {
+                    Some(q) => format!("网页搜索：{q}"),
+                    None => "网页搜索".into(),
+                }
+            } else if !kind.is_empty() {
+                match query {
+                    Some(q) => format!("{kind}：{q}"),
+                    None => kind.to_string(),
+                }
+            } else {
+                flatten_rich_content(item.get("content"))
+            }
+        }
         _ => flatten_rich_content(item.get("content")),
     }
 }
@@ -676,7 +830,10 @@ fn codex_event_is_agent_activity(event: &PreviewEvent) -> bool {
 }
 
 fn claude_event_is_agent_activity(event: &PreviewEvent) -> bool {
-    event
+    matches!(
+        event.raw.get("type").and_then(Value::as_str),
+        Some("user" | "assistant")
+    ) && event
         .raw
         .get("message")
         .and_then(|message| message.get("role"))
@@ -976,10 +1133,34 @@ fn read_token_total_from_range(file: &mut File, start: u64, end: u64) -> AppResu
 }
 
 pub fn token_total_from_value(raw: &Value) -> Option<i64> {
-    if raw.get("type").and_then(Value::as_str) != Some("event_msg") {
+    let outer = raw.get("type").and_then(Value::as_str)?;
+    let payload = raw.get("payload")?;
+    if outer == "token_usage_record" {
+        return nonnegative_i64(
+            payload
+                .get("thread_token_usage")
+                .and_then(|usage| usage.get("total_tokens")),
+        )
+        .or_else(|| {
+            nonnegative_i64(
+                payload
+                    .get("turn_token_usage")
+                    .and_then(|usage| usage.get("total_tokens")),
+            )
+        })
+        .or_else(|| {
+            nonnegative_i64(
+                payload
+                    .get("usage")
+                    .and_then(|usage| usage.get("total_tokens")),
+            )
+        })
+        .or_else(|| nonnegative_i64(payload.get("total_tokens")))
+        .or_else(|| nonnegative_i64(raw.get("total_tokens")));
+    }
+    if outer != "event_msg" {
         return None;
     }
-    let payload = raw.get("payload")?;
     if payload.get("type").and_then(Value::as_str) != Some("token_count") {
         return None;
     }
@@ -2134,5 +2315,120 @@ mod tests {
             Some("hello")
         );
         Ok(())
+    }
+
+    #[test]
+    fn classifies_new_codex_item_completed_types_and_token_usage_record() {
+        for (item, expected_role, expected_substr) in [
+            (
+                serde_json::json!({"type":"WebSearch","id":"1","query":"rust sqlite"}),
+                "tool_call",
+                "rust sqlite",
+            ),
+            (
+                serde_json::json!({"type":"SubAgentActivity","id":"2","kind":"started","agent_path":"/root/audit"}),
+                "subagent",
+                "audit 已启动",
+            ),
+            (
+                serde_json::json!({"type":"Plan","id":"3","text":"# 实施方案"}),
+                "meta",
+                "实施方案",
+            ),
+            (
+                serde_json::json!({"type":"ImageView","id":"4","path":"C:/img.png"}),
+                "tool_call",
+                "img.png",
+            ),
+            (
+                serde_json::json!({"type":"ContextCompaction","id":"5"}),
+                "meta",
+                "上下文压缩",
+            ),
+            (
+                serde_json::json!({"type":"CollabAgentToolCall","id":"6","tool":"wait"}),
+                "tool_call",
+                "wait",
+            ),
+            (
+                serde_json::json!({"type":"DynamicToolCall","id":"7","namespace":"codex_app","tool":"deps"}),
+                "tool_call",
+                "codex_app.deps",
+            ),
+            (
+                serde_json::json!({"type":"ImageGeneration","id":"8","revisedPrompt":"icon"}),
+                "tool_call",
+                "icon",
+            ),
+            (
+                serde_json::json!({"type":"Sleep","id":"9","durationMs":3500}),
+                "meta",
+                "3.5s",
+            ),
+            (
+                serde_json::json!({"type":"Extension","kind":"web.search","id":"10","query":"android 17"}),
+                "tool_call",
+                "android 17",
+            ),
+        ] {
+            let raw = serde_json::json!({
+                "timestamp": "2026-12-14T09:54:35Z",
+                "type": "event_msg",
+                "payload": {"type": "item_completed", "item": item}
+            });
+            let ev = classify(0, raw);
+            assert_eq!(ev.role, expected_role, "item summary={}", ev.text_summary);
+            assert!(
+                ev.text_summary.contains(expected_substr),
+                "expected '{}' in '{}'",
+                expected_substr,
+                ev.text_summary
+            );
+        }
+
+        let token_record = serde_json::json!({
+            "timestamp": "2026-12-14T09:54:35.110Z",
+            "ordinal": 14,
+            "type": "token_usage_record",
+            "payload": {
+                "usage": {"total_tokens": 1200},
+                "turn_token_usage": {"total_tokens": 5000},
+                "thread_token_usage": {"total_tokens": 107583}
+            }
+        });
+        assert_eq!(token_total_from_value(&token_record), Some(107_583));
+        let ev = classify(1, token_record);
+        assert_eq!(ev.role, "meta");
+        assert_eq!(ev.kind, "token_usage_record");
+        assert_eq!(ev.text_summary, "tokens: 107583");
+    }
+
+    #[test]
+    fn claude_agent_activity_ignores_api_request_blob_with_assistant_message() {
+        let blob = PreviewEvent {
+            index: 0,
+            timestamp: String::new(),
+            role: "other".into(),
+            kind: "api-request-blob".into(),
+            text_summary: String::new(),
+            raw: serde_json::json!({
+                "type": "api-request-blob",
+                "message": {"role": "assistant", "content": "leaked wire payload"}
+            }),
+        };
+        assert!(!claude_event_is_agent_activity(&blob));
+
+        let real = PreviewEvent {
+            index: 1,
+            timestamp: String::new(),
+            role: "assistant".into(),
+            kind: "assistant".into(),
+            text_summary: "ok".into(),
+            raw: serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+            }),
+        };
+        assert!(claude_event_is_agent_activity(&real));
     }
 }

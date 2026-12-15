@@ -1261,9 +1261,76 @@ pub fn repair_session_index(codex_dir: String, dry_run: bool) -> AppResult<Index
     )
 }
 
+fn existing_index_thread_names(codex: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let index_path = paths::session_index_path(codex);
+    if let Ok(file) = fs::File::open(&index_path) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(id) = value
+                .get("id")
+                .or_else(|| value.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if let Some(name) = value
+                .get("thread_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    if let Ok(state) = state_db::open_ro(codex) {
+        if let Ok(cols) = threads_table_columns(&state) {
+            let has_name = cols.iter().any(|c| c == "name");
+            let has_title = cols.iter().any(|c| c == "title");
+            let sql = match (has_name, has_title) {
+                (true, true) => Some(
+                    "SELECT id, COALESCE(NULLIF(TRIM(name),''), NULLIF(TRIM(title),'')) FROM threads",
+                ),
+                (true, false) => Some("SELECT id, NULLIF(TRIM(name),'') FROM threads"),
+                (false, true) => Some("SELECT id, NULLIF(TRIM(title),'') FROM threads"),
+                (false, false) => None,
+            };
+            if let Some(sql) = sql {
+                if let Ok(mut stmt) = state.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    }) {
+                        for (id, custom) in rows.flatten() {
+                            if let Some(custom) = custom.filter(|s| !s.is_empty()) {
+                                names.insert(id, custom);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn format_index_updated_at(updated_at_ms: i64) -> String {
+    if updated_at_ms > 0 {
+        if let Some(dt) = chrono::DateTime::from_timestamp_millis(updated_at_ms) {
+            return dt.to_rfc3339();
+        }
+    }
+    chrono::Utc::now().to_rfc3339()
+}
+
 fn repair_session_index_locked(codex_dir: String, dry_run: bool) -> AppResult<IndexRepairReport> {
     let codex = PathBuf::from(&codex_dir);
     let rollouts = family::scan_rollouts(&codex)?;
+    let preserved_names = existing_index_thread_names(&codex);
     // 分页会话的存根与延续文件共用同一 id；索引必须指向延续文件且不得重复。
     let mut chosen = BTreeMap::new();
     let mut written = 0u32;
@@ -1273,25 +1340,29 @@ fn repair_session_index_locked(codex_dir: String, dry_run: bool) -> AppResult<In
     for p in &rollouts {
         match read_rollout_brief(&codex, p) {
             Ok(Some(b)) => {
-                let updated = if b.updated_at_ms > 0 {
+                let updated_ms = if b.updated_at_ms > 0 {
                     b.updated_at_ms
                 } else if b.created_at_ms > 0 {
                     b.created_at_ms
                 } else {
                     0
                 };
+                let thread_name = preserved_names
+                    .get(&b.id)
+                    .cloned()
+                    .unwrap_or_else(|| b.first_user_message.clone());
                 let abs = b.path.to_string_lossy().into_owned();
                 let entry = serde_json::json!({
                     "id": b.id,
-                    "thread_name": b.first_user_message.clone(),
+                    "thread_name": thread_name,
                     "rollout_path": abs,
-                    "updated_at": updated,
+                    "updated_at": format_index_updated_at(updated_ms),
                 });
                 prefer_continuation_entry(
                     &mut chosen,
                     b.id.clone(),
                     (entry, true),
-                    updated,
+                    updated_ms,
                     &b.path,
                 );
             }
@@ -1304,11 +1375,12 @@ fn repair_session_index_locked(codex_dir: String, dry_run: bool) -> AppResult<In
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
+                    let thread_name = preserved_names.get(&id).cloned().unwrap_or_default();
                     let entry = serde_json::json!({
                         "id": id,
-                        "thread_name": "",
+                        "thread_name": thread_name,
                         "rollout_path": p.to_string_lossy(),
-                        "updated_at": mtime_ms,
+                        "updated_at": format_index_updated_at(mtime_ms),
                     });
                     prefer_continuation_entry(&mut chosen, id, (entry, false), mtime_ms, p);
                 }
@@ -2609,6 +2681,9 @@ const THREADS_OPTIONAL_COLS: &[&str] = &[
     "recency_at_ms",
     "history_mode",
     "name",
+    "originator",
+    "creator_user_id",
+    "creator_account_id",
 ];
 
 /// threads 表当前实际存在的列名（按建表顺序）。
@@ -2744,8 +2819,9 @@ fn threads_upsert_sql(cols: &[&str]) -> String {
             "preview" => {
                 "preview=COALESCE(NULLIF(excluded.preview,''), threads.preview)".to_string()
             }
-            // 显式 Git 元数据更新只存在数据库中，陈旧 rollout 不得覆盖非空值。
-            "git_sha" | "git_branch" | "git_origin_url" => {
+            // 显式 Git/身份元数据更新只存在数据库中，陈旧 rollout 不得覆盖非空值。
+            "git_sha" | "git_branch" | "git_origin_url" | "originator" | "creator_user_id"
+            | "creator_account_id" => {
                 format!("{c}=COALESCE(threads.{c}, excluded.{c})")
             }
             _ => format!("{c}=excluded.{c}"),
@@ -8602,7 +8678,7 @@ mod tests {
         for (outcome, paginated, locked, expected_ok, expected_calls) in [
             ("mismatch_ok", true, false, true, 2),
             ("mismatch_then_fail", true, false, false, 2),
-            ("mismatch_future", true, false, false, 1),
+            ("mismatch_future", true, false, true, 2),
             ("mismatch_ok", false, false, false, 1),
             ("mismatch_ok", true, true, false, 1),
         ] {
@@ -13555,6 +13631,42 @@ mod tests {
             gui_visible_title("", r#"{"type":"summary","summary":"总结标题"}"#).as_deref(),
             Some("总结标题")
         );
+    }
+
+    #[test]
+    fn repair_index_writes_rfc3339_updated_at_and_preserves_custom_title() -> AppResult<()> {
+        let codex = temp_codex_dir("cc-session-manager-index-title-rfc3339-test");
+        let id = "01a273f9-74d5-7c13-b6b2-0b3f8482a277";
+        write_rollout(&codex, id, DEFAULT_PROVIDER)?;
+        let rollout = family::scan_rollouts(&codex)?
+            .into_iter()
+            .next()
+            .expect("rollout created");
+        {
+            let state = rusqlite::Connection::open(codex.join("state_5.sqlite"))?;
+            state.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, name TEXT);",
+            )?;
+            state.execute(
+                "INSERT INTO threads VALUES (?1, ?2, 'legacy title', '自定义会话名称')",
+                rusqlite::params![id, rollout.to_string_lossy().as_ref()],
+            )?;
+        }
+
+        let report = repair_session_index(codex.to_string_lossy().into_owned(), false)?;
+        assert_eq!(report.written, 1);
+
+        let content = fs::read_to_string(paths::session_index_path(&codex))?;
+        let entry: Value = serde_json::from_str(content.lines().next().unwrap())?;
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["thread_name"], "自定义会话名称");
+        let updated_at = entry["updated_at"]
+            .as_str()
+            .expect("updated_at must be RFC3339 string, not integer ms");
+        assert!(chrono::DateTime::parse_from_rfc3339(updated_at).is_ok());
+
+        fs::remove_dir_all(&codex).ok();
+        Ok(())
     }
 }
 

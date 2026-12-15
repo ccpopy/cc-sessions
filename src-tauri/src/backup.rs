@@ -3347,13 +3347,20 @@ fn insert_restore_thread_history_rows(
         let allowed = allowed_columns
             .get(&row.table)
             .ok_or_else(|| AppError::Other(format!("目标 thread history 缺少表: {}", row.table)))?;
-        if let Some(unknown) = row.values.keys().find(|column| !allowed.contains(*column)) {
+        // 跨版本恢复（例如 0.178 mig 11 备份还原到较旧 Codex）：取备份列与目标表列的公共交集，
+        // 避免高版本新增列（如 items_revision/client_turn_id）导致整个还原失败。
+        let columns = row
+            .values
+            .keys()
+            .filter(|column| allowed.contains(*column))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !columns.iter().any(|column| column == "thread_id") {
             return Err(AppError::Other(format!(
-                "thread_history.ndjson 包含目标 {} 表不存在的列: {unknown}",
+                "thread_history.ndjson 与目标 {} 表没有包含 thread_id 的公共列",
                 row.table
             )));
         }
-        let columns = row.values.keys().cloned().collect::<Vec<_>>();
         let quoted_columns = columns
             .iter()
             .map(|column| quoted_sql_identifier(column))
@@ -3513,7 +3520,9 @@ fn restore_one(
         "Codex rollout 还原目标",
     )?;
     verify_restore_source(backup, &src, target, PROVIDER_CODEX)?;
-    if dest.exists() && !overwrite {
+    let dest_conflicts_on_disk =
+        dest.exists() || crate::rollout_io::resolve(&dest).is_ok_and(|resolved| resolved.is_file());
+    if dest_conflicts_on_disk && !overwrite {
         result.conflict = true;
         return Ok(result);
     }
@@ -3576,7 +3585,7 @@ fn restore_one(
             Err(rusqlite::Error::QueryReturnedNoRows) => false,
             Err(error) => return Err(error.into()),
         };
-    if (thread_exists || dest.exists()) && !overwrite {
+    if (thread_exists || dest_conflicts_on_disk) && !overwrite {
         result.conflict = true;
         return Ok(result);
     }
@@ -3775,9 +3784,13 @@ fn restore_one(
 
         // 全局状态在一致快照时尚不存在，说明 Desktop 未初始化该 Codex home。
         // 此时必须保持 no-op；若文件随后由 Desktop 并发创建，也不能把它误当作
-        // 本次还原生成的文件并在补偿时删除。
-        if snapshots.was_present("Codex global state")? {
-            snapshots.start("Codex global state")?;
+        // 本次还原生成的文件并在补偿时删除。新版 Desktop 使用 `.codex-global-state.sqlite`，
+        // 其补偿由 `StateMutationReceipt` 按键级 CAS 完成。
+        let has_sqlite_global_state = paths::codex_global_state_sqlite_path(codex).is_file();
+        if has_sqlite_global_state || snapshots.was_present("Codex global state")? {
+            if !has_sqlite_global_state {
+                snapshots.start("Codex global state")?;
+            }
             project_state_receipt =
                 crate::codex_projects::sync_thread_project_assignment_with_receipt(
                     codex,
@@ -6526,6 +6539,196 @@ mod tests {
 
         remove_directory_link(&backup.join("sessions"))?;
         assert!(source.is_file(), "external payload must remain untouched");
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_restore_detects_compressed_zst_conflict_and_intersects_thread_history_columns(
+    ) -> AppResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cc-backup-zst-cols-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let backup_root = root.join("backups");
+        let backup = backup_root.join("b1");
+        let target_codex = root.join("target-codex");
+        let id = "01a273f9-74d5-7c13-b6b2-0b3f8482a266";
+        let rel = format!("sessions/2026/12/14/rollout-2026-12-14T10-00-00-{id}.jsonl");
+        fs::create_dir_all(backup.join("sessions/2026/12/14"))?;
+        fs::create_dir_all(target_codex.join("sessions/2026/12/14"))?;
+
+        let rollout_body = format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-14T10:00:00Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {"id": id, "cwd": r"F:\work", "history_mode": "paginated"}
+            })
+        );
+        let backup_rollout = backup.join(&rel);
+        fs::write(&backup_rollout, &rollout_body)?;
+
+        let threads_json = serde_json::to_string(&vec![serde_json::json!({
+            "id": id,
+            "rollout_path": target_codex.join(&rel).to_string_lossy(),
+            "cwd": r"F:\work",
+            "title": "hello",
+            "first_user_message": "hello",
+            "preview": "hello",
+            "future_extra_column": "ignored-on-older-target"
+        })])?;
+        fs::write(backup.join("threads.json"), &threads_json)?;
+        fs::write(backup.join("history.jsonl"), "")?;
+        fs::write(backup.join("logs.ndjson"), "")?;
+
+        // Backup thread_history.ndjson contains mig 11 columns not present on older target DB.
+        let history_row = CodexThreadHistoryBackupRow {
+            table: "thread_history_projection_state".to_string(),
+            values: BTreeMap::from([
+                (
+                    "thread_id".to_string(),
+                    PortableSqliteValue::Text(id.to_string()),
+                ),
+                (
+                    "next_rollout_byte_offset".to_string(),
+                    PortableSqliteValue::Integer(rollout_body.len() as i64),
+                ),
+                (
+                    "next_rollout_ordinal".to_string(),
+                    PortableSqliteValue::Integer(1),
+                ),
+                (
+                    "items_revision".to_string(),
+                    PortableSqliteValue::Text("AABBCCDD00112233445566778899EEFF".to_string()),
+                ),
+                (
+                    "items_revision_byte_offset".to_string(),
+                    PortableSqliteValue::Integer(rollout_body.len() as i64),
+                ),
+            ]),
+        };
+        fs::write(
+            backup.join(CODEX_THREAD_HISTORY_FILE),
+            format!("{}\n", serde_json::to_string(&history_row)?),
+        )?;
+
+        let artifacts = [
+            "history.jsonl",
+            "logs.ndjson",
+            "threads.json",
+            CODEX_THREAD_HISTORY_FILE,
+        ]
+        .into_iter()
+        .map(|name| -> AppResult<ManifestArtifact> {
+            let p = backup.join(name);
+            Ok(ManifestArtifact {
+                relpath: name.to_string(),
+                bytes: fs::metadata(&p)?.len(),
+                sha256: sha256_file(&p)?,
+            })
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+
+        let manifest = Manifest {
+            version: 6,
+            provider: Some(PROVIDER_CODEX.to_string()),
+            created_at: "2026-12-14T10:00:00Z".to_string(),
+            app_version: "0.7.7".to_string(),
+            codex_dir: target_codex.to_string_lossy().into_owned(),
+            claude_dir: None,
+            opencode_dir: None,
+            note: None,
+            artifacts,
+            sessions: vec![ManifestSession {
+                id: id.to_string(),
+                provider: Some(PROVIDER_CODEX.to_string()),
+                rollout_relpath: rel.clone(),
+                history_base_rollouts: Vec::new(),
+                source_relpath: None,
+                sidecar_relpath: None,
+                sidecar_files: Vec::new(),
+                companions_relpath: None,
+                companion_files: Vec::new(),
+                tasks_relpath: None,
+                task_files: Vec::new(),
+                title: "hello".to_string(),
+                cwd: r"F:\work".to_string(),
+                created_at: 1797242000,
+                updated_at: 1797242000,
+                tokens_used: 0,
+                model: None,
+                bytes_rollout: fs::metadata(&backup_rollout)?.len(),
+                logs_count: 0,
+                history_rows: 0,
+                sha256_rollout: sha256_file(&backup_rollout)?,
+            }],
+        };
+        fs::write(
+            backup.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+
+        // Seed older target state_5.sqlite and thread_history_1.sqlite (without mig 11 columns).
+        {
+            let state = rusqlite::Connection::open(target_codex.join("state_5.sqlite"))?;
+            state.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, first_user_message TEXT);",
+            )?;
+            let hist = rusqlite::Connection::open(target_codex.join("thread_history_1.sqlite"))?;
+            hist.execute_batch(
+                "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT);
+                 CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT);
+                 CREATE TABLE thread_realtime_items (thread_id TEXT, item_id TEXT);
+                 CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER, next_rollout_ordinal INTEGER);",
+            )?;
+        }
+
+        // 1) Target already has a compressed `.jsonl.zst` at the same stem -> non-overwrite must detect conflict!
+        let existing_zst = target_codex.join(format!("{rel}.zst"));
+        fs::write(
+            &existing_zst,
+            zstd::stream::encode_all(rollout_body.as_bytes(), 3)?,
+        )?;
+        let conflict_res = restore_session(
+            Some(PROVIDER_CODEX.to_string()),
+            backup_root.to_string_lossy().into_owned(),
+            backup.to_string_lossy().into_owned(),
+            target_codex.to_string_lossy().into_owned(),
+            None,
+            id.to_string(),
+            None,
+            false,
+        )?;
+        assert!(
+            conflict_res.conflict,
+            "existing .jsonl.zst must trigger conflict"
+        );
+        assert!(!conflict_res.rollout_copied);
+
+        // 2) With overwrite=true, restore succeeds AND intersects columns for both threads & thread_history!
+        let ok_res = restore_session(
+            Some(PROVIDER_CODEX.to_string()),
+            backup_root.to_string_lossy().into_owned(),
+            backup.to_string_lossy().into_owned(),
+            target_codex.to_string_lossy().into_owned(),
+            None,
+            id.to_string(),
+            None,
+            true,
+        )?;
+        assert!(ok_res.ok, "{:?}", ok_res.error);
+        assert!(ok_res.threads_inserted);
+        let hist = rusqlite::Connection::open(target_codex.join("thread_history_1.sqlite"))?;
+        let offset: i64 = hist.query_row(
+            "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(offset, rollout_body.len() as i64);
+
         fs::remove_dir_all(root).ok();
         Ok(())
     }

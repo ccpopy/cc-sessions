@@ -34,11 +34,17 @@ impl Drop for SqliteSnapshot {
 }
 
 pub fn open(codex_dir: &Path) -> AppResult<Connection> {
+    let path = paths::state_db_path(codex_dir)?;
+    let existed = path.is_file() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
     let conn = Connection::open_with_flags(
-        paths::state_db_path(codex_dir)?,
+        &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // 已有库保留其既有 journal_mode（兼容 codex migrate-nfs-db 切成的 DELETE 等模式），
+    // 仅在新建/空库时初始化为 WAL。
+    if !existed {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
@@ -77,6 +83,83 @@ pub(crate) fn open_ro_at(source: PathBuf, db_name: &str) -> AppResult<ReadOnlyCo
     })
 }
 
+const PROBE_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Strictly side-effect-free read-only probe for SQLite databases.
+///
+/// Never creates/touches `-shm` or modifies the target database/WAL mtime:
+/// - When no non-empty `-wal` exists on a local filesystem, opens directly with `?mode=ro&immutable=1`.
+/// - When a non-empty `-wal` exists (or on WSL UNC), copies db + sidecars to a temporary snapshot
+///   (up to `PROBE_SNAPSHOT_MAX_BYTES`) so latest WAL commits are visible without touching the
+///   original directory or `-shm`. Falls back to direct read-only open only for oversized DBs.
+pub(crate) fn open_ro_probe_at(source: &Path) -> AppResult<ReadOnlyConnection> {
+    let db_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state_5.sqlite");
+    let wal_path = sqlite_sidecar_path(source, "-wal");
+    let has_nonempty_wal = fs::metadata(&wal_path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false);
+
+    if paths::is_wsl_unc_path(source) {
+        return open_ro_at(source.to_path_buf(), db_name);
+    }
+
+    if !has_nonempty_wal {
+        if let Ok(conn) = open_ro_immutable(source) {
+            return Ok(ReadOnlyConnection {
+                conn,
+                _snapshot: None,
+            });
+        }
+    }
+
+    let db_bytes = fs::metadata(source).map(|meta| meta.len()).unwrap_or(0);
+    let wal_bytes = fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0);
+    if has_nonempty_wal && db_bytes.saturating_add(wal_bytes) <= PROBE_SNAPSHOT_MAX_BYTES {
+        if let Some(parent) = source.parent() {
+            if let Ok((snapshot_db, snapshot)) = snapshot_sqlite_db(parent, db_name) {
+                if let Ok(conn) = Connection::open_with_flags(
+                    snapshot_db,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    return Ok(ReadOnlyConnection {
+                        conn,
+                        _snapshot: snapshot,
+                    });
+                }
+            }
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    Ok(ReadOnlyConnection {
+        conn,
+        _snapshot: None,
+    })
+}
+
+fn open_ro_immutable(source: &Path) -> AppResult<Connection> {
+    let canonical = source.canonicalize()?;
+    let clean = PathBuf::from(paths::strip_verbatim(&canonical.to_string_lossy()));
+    let mut uri = url::Url::from_file_path(&clean)
+        .map_err(|_| AppError::Path(format!("无法构造只读 SQLite URI: {}", source.display())))?;
+    uri.query_pairs_mut()
+        .append_pair("mode", "ro")
+        .append_pair("immutable", "1");
+    let conn = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    Ok(conn)
+}
+
 pub fn count_threads(codex_dir: &Path) -> AppResult<u32> {
     let conn = open_ro(codex_dir)?;
     let n: u32 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
@@ -84,11 +167,7 @@ pub fn count_threads(codex_dir: &Path) -> AppResult<u32> {
 }
 
 pub fn count_threads_at(db_path: &Path) -> AppResult<u32> {
-    let db_name = db_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state_5.sqlite");
-    let conn = open_ro_at(db_path.to_path_buf(), db_name)?;
+    let conn = open_ro_probe_at(db_path)?;
     let n: u32 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
     Ok(n)
 }
@@ -233,6 +312,47 @@ mod tests {
             fs::read(root.join("sqlite/state_5.sqlite"))?,
             b"nested sentinel"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_preserves_existing_delete_journal_mode_for_nfs_dbs() -> AppResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cc-state-delete-journal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root)?;
+        let state_path = root.join("state_5.sqlite");
+        let logs_path = root.join("logs_2.sqlite");
+
+        {
+            let seed = Connection::open(&state_path)?;
+            seed.execute_batch(
+                "PRAGMA journal_mode=DELETE; CREATE TABLE threads (id TEXT PRIMARY KEY);",
+            )?;
+            let logs_seed = Connection::open(&logs_path)?;
+            logs_seed.execute_batch(
+                "PRAGMA journal_mode=DELETE; CREATE TABLE logs (id INTEGER PRIMARY KEY, thread_id TEXT);",
+            )?;
+        }
+
+        let state_conn = open(&root)?;
+        let state_mode: String =
+            state_conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(state_mode.to_ascii_lowercase(), "delete");
+        drop(state_conn);
+
+        let logs_conn = crate::logs_db::open(&root)?;
+        let logs_mode: String =
+            logs_conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(logs_mode.to_ascii_lowercase(), "delete");
+        drop(logs_conn);
+
         fs::remove_dir_all(root)?;
         Ok(())
     }

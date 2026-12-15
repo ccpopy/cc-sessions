@@ -1,13 +1,45 @@
-//! Narrow compatibility bridge for the independently tested Codex 0.167.1.
+//! Narrow compatibility bridge for Codex >= 0.167.1 `thread/resume` provider mismatches.
 //! Magpie's paginated-row observation informed this independently written code.
 //! Unlike a permanent DB-only retag, Core must resume and persist its own settings.
 use super::*;
+
+const MIN_COMPAT_NATIVE_VERSION: (u64, u64, u64) = (0, 167, 1);
+
+fn is_supported_compat_version(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (trimmed, None),
+    };
+    let core = core.split_once('+').map_or(core, |(c, _)| c);
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        major.parse::<u64>(),
+        minor.parse::<u64>(),
+        patch.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    match (major, minor, patch).cmp(&MIN_COMPAT_NATIVE_VERSION) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => pre.is_none(),
+        std::cmp::Ordering::Less => false,
+    }
+}
 
 fn eligible(error: &AppError, from: &str, to: &str) -> bool {
     matches!(error, AppError::NativeProviderMismatch {
         method, native_version, model_provider, current_model_provider, ..
     } if method == "thread/resume"
-        && native_version.as_deref() == Some("0.167.1")
+        && native_version
+            .as_deref()
+            .is_some_and(is_supported_compat_version)
         && model_provider == from && current_model_provider == to && from != to)
 }
 
@@ -162,12 +194,18 @@ mod tests {
     }
 
     #[test]
-    fn fallback_requires_exact_version_and_structured_routing_error() {
+    fn fallback_requires_semver_at_least_0_167_1_and_structured_routing_error() {
         for (version, saved, current, expected) in [
             ("0.167.1", "source", "target", true),
-            ("0.167.2", "source", "target", false),
+            ("0.167.2", "source", "target", true),
+            ("0.172.0", "source", "target", true),
+            ("0.177.4", "source", "target", true),
+            ("0.178.0-alpha.5", "source", "target", true),
+            ("1.0.0", "source", "target", true),
+            ("0.167.0", "source", "target", false),
             ("0.167.0-alpha.4.1", "source", "target", false),
             ("0.167.1-alpha.1", "source", "target", false),
+            ("invalid-version", "source", "target", false),
             ("0.167.1", "other", "target", false),
             ("0.167.1", "source", "other", false),
         ] {
@@ -178,7 +216,7 @@ mod tests {
                 model_provider: saved.into(),
                 current_model_provider: current.into(),
             };
-            assert_eq!(eligible(&error, "source", "target"), expected);
+            assert_eq!(eligible(&error, "source", "target"), expected, "{version}");
         }
         assert!(!eligible(
             &AppError::Other("modelProviderMismatch".into()),

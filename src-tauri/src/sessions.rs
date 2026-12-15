@@ -955,16 +955,23 @@ fn move_session_cwd_locked_with_post_project_sync(
     let (family_id, ids) = resolve_family_ids_for_move(&store, &id)?;
     crate::codex_projects::validate_thread_project_assignments(&codex, &ids, &new_cwd)?;
     let mut rollouts = HashMap::new();
+    let mut paginated_ids = HashSet::new();
     let mut old_cwd = String::new();
     for sid in &ids {
         let rollout = locate_session_rollout(&codex, sid)?;
         let rollout = crate::rollout_io::materialize_for_write(&rollout)?;
+        if crate::logical_history::is_paginated(&rollout)? {
+            paginated_ids.insert(sid.clone());
+        }
         let current_cwd =
             crate::codex_rollout_cwd::read_effective_cwd(&rollout, sid)?.unwrap_or_default();
         if sid == &id {
             old_cwd = paths::host_path_string_from_codex_record(&codex, &current_cwd);
         }
         rollouts.insert(sid.clone(), rollout);
+    }
+    if !paginated_ids.is_empty() {
+        ensure_no_history_base_children_for_move(&codex, &paginated_ids, &rollouts)?;
     }
     let activity = crate::codex_activity::SessionActivityGuard::observe(
         &codex,
@@ -984,10 +991,21 @@ fn move_session_cwd_locked_with_post_project_sync(
     } else {
         "SELECT COALESCE(NULLIF(title,''), COALESCE(first_user_message,'')) FROM threads WHERE id = ?"
     };
+    let move_history_attached = if !paginated_ids.is_empty() {
+        attach_optional_move_history_db(&codex, &state)?
+    } else {
+        false
+    };
+    let move_turn_metadata_attached = if !paginated_ids.is_empty() {
+        attach_optional_move_turn_metadata_db(&codex, &state)?
+    } else {
+        false
+    };
     let transaction =
         rusqlite::Transaction::new_unchecked(&state, rusqlite::TransactionBehavior::Immediate)?;
     let mut journal = crate::mutation_journal::MutationJournal::default();
     let mut rollout_rewritten = false;
+    let mut paginated_rewritten_ids = Vec::new();
     let operation = (|| -> AppResult<(u32, bool)> {
         activity.ensure_unchanged()?;
         for sid in &ids {
@@ -998,6 +1016,14 @@ fn move_session_cwd_locked_with_post_project_sync(
                 rewrite_rollout_cwd(rollout, sid, &target_record)
             })?;
             rollout_rewritten |= rewritten;
+            if rewritten && paginated_ids.contains(sid) {
+                paginated_rewritten_ids.push(sid.clone());
+                if let Some(file_id) = codex_delete::rollout_filename_thread_id(rollout) {
+                    if !paginated_rewritten_ids.contains(&file_id) {
+                        paginated_rewritten_ids.push(file_id);
+                    }
+                }
+            }
             if !crate::repair::upsert_thread_from_rollout(
                 &codex,
                 &transaction,
@@ -1008,6 +1034,17 @@ fn move_session_cwd_locked_with_post_project_sync(
                     "rollout 缺少有效 session_meta.id，无法同步 threads: {}",
                     rollout.to_string_lossy()
                 )));
+            }
+        }
+
+        // 原地改写 paginated rollout 的 cwd 会改变字节偏移，必须清理对应分页投影与 turn_metadata，
+        // 让 Codex 官方投影器在下次加载时基于最新 JSONL 重建精确字节偏移与 items_revision。
+        if !paginated_rewritten_ids.is_empty() {
+            if move_history_attached {
+                invalidate_moved_thread_history(&transaction, &paginated_rewritten_ids)?;
+            }
+            if move_turn_metadata_attached {
+                invalidate_moved_turn_metadata(&transaction, &paginated_rewritten_ids)?;
             }
         }
 
@@ -1086,9 +1123,14 @@ fn move_session_cwd_locked_with_post_project_sync(
         }
     };
 
+    let mut desktop_restart_required = crate::codex_projects::should_defer_desktop_state_mutation();
+    if crate::codex_projects::sync_moved_thread_catalog_cwd(&codex, &ids, &new_cwd).is_err() {
+        desktop_restart_required = true;
+    }
+
     Ok(MoveSessionCwdReport {
         recovery_manifest: None,
-        desktop_restart_required: crate::codex_projects::should_defer_desktop_state_mutation(),
+        desktop_restart_required,
         old_cwd,
         new_cwd,
         threads_updated,
@@ -1099,6 +1141,171 @@ fn move_session_cwd_locked_with_post_project_sync(
         target_project_id: None,
         requires_project_open: false,
     })
+}
+
+fn ensure_no_history_base_children_for_move(
+    codex: &Path,
+    paginated_ids: &HashSet<String>,
+    rollouts: &HashMap<String, PathBuf>,
+) -> AppResult<()> {
+    let mut moved_thread_ids: HashSet<String> = paginated_ids.iter().cloned().collect();
+    let mut moved_paths: HashSet<PathBuf> = HashSet::new();
+    for sid in paginated_ids {
+        if let Some(rollout) = rollouts.get(sid) {
+            if let Ok(canonical) = rollout.canonicalize() {
+                moved_paths.insert(canonical);
+            }
+            if let Some(file_id) = codex_delete::rollout_filename_thread_id(rollout) {
+                moved_thread_ids.insert(file_id);
+            }
+        }
+    }
+    let mut candidates = family::scan_rollouts(codex)?;
+    candidates.extend(family::scan_archived_rollouts(codex)?);
+    for candidate in candidates {
+        if candidate
+            .canonicalize()
+            .ok()
+            .is_some_and(|c| moved_paths.contains(&c))
+        {
+            continue;
+        }
+        let Ok(meta) = family::read_physical_session_meta(&candidate) else {
+            continue;
+        };
+        let payload = meta.get("payload").unwrap_or(&meta);
+        let Some(base_id) = payload
+            .get("history_base")
+            .and_then(|base| base.get("thread_id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if moved_thread_ids.contains(base_id) {
+            let child_id = payload
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("未知子分支");
+            return Err(AppError::Other(format!(
+                "无法移动工作目录：分页会话 {base_id} 的历史正被子分支 {child_id} 通过 history_base 引用，原地改写 rollout 会破坏子分支字节偏移。请保留原目录或在 Codex App 中调整项目归属"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn attach_optional_move_history_db(codex: &Path, conn: &rusqlite::Connection) -> AppResult<bool> {
+    let history_path = paths::thread_history_db_path(codex)?;
+    let metadata = match fs::symlink_metadata(&history_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
+        return Err(AppError::Path(format!(
+            "Codex thread history 数据库不是普通文件: {}",
+            history_path.to_string_lossy()
+        )));
+    }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS move_history",
+        [history_path.to_string_lossy().into_owned()],
+    )?;
+    for table in [
+        "thread_turns",
+        "thread_items",
+        "thread_history_projection_state",
+        "thread_realtime_items",
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM move_history.sqlite_schema WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn invalidate_moved_thread_history(
+    transaction: &rusqlite::Transaction<'_>,
+    thread_ids: &[String],
+) -> AppResult<()> {
+    for thread_id in thread_ids {
+        transaction.execute(
+            "DELETE FROM move_history.thread_items WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM move_history.thread_realtime_items WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM move_history.thread_turns WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM move_history.thread_history_projection_state WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn attach_optional_move_turn_metadata_db(
+    codex: &Path,
+    conn: &rusqlite::Connection,
+) -> AppResult<bool> {
+    let path = paths::turn_metadata_db_path(codex)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
+        return Err(AppError::Path(format!(
+            "Codex turn metadata 数据库不是普通文件: {}",
+            path.to_string_lossy()
+        )));
+    }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS move_turn_metadata",
+        [path.to_string_lossy().into_owned()],
+    )?;
+    let has_turns: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM move_turn_metadata.sqlite_schema WHERE type='table' AND name='turns')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(has_turns)
+}
+
+fn invalidate_moved_turn_metadata(
+    transaction: &rusqlite::Transaction<'_>,
+    rollout_ids: &[String],
+) -> AppResult<()> {
+    let has_facts: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM move_turn_metadata.sqlite_schema WHERE type='table' AND name='facts')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    for rollout_id in rollout_ids {
+        if has_facts {
+            transaction.execute(
+                "DELETE FROM move_turn_metadata.facts WHERE turn IN (SELECT id FROM move_turn_metadata.turns WHERE rollout = ?1)",
+                [rollout_id],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM move_turn_metadata.turns WHERE rollout = ?1",
+            [rollout_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// 带锁的入口：校验 provider、校验路径、上锁后委托 move_session_cwd_locked。
@@ -1431,9 +1638,10 @@ fn load_usable_family_branches(
         if archived != 0 {
             continue;
         }
-        let rollout = PathBuf::from(paths::strip_verbatim(
+        let raw_rollout = PathBuf::from(paths::strip_verbatim(
             &paths::host_path_string_from_codex_record(codex_dir, &raw_path),
         ));
+        let rollout = crate::rollout_io::resolve(&raw_rollout).unwrap_or(raw_rollout);
         if !rollout.starts_with(&sessions_root) || !rollout.is_file() {
             continue;
         }
@@ -2081,6 +2289,13 @@ fn delete_claude_targets(
             ) {
                 Ok(deleted) => result.file_history_deleted = deleted,
                 Err(error) => append_error(result, error.to_string()),
+            }
+            if let Err(error) = cleanup_claude_session_dir(
+                claude_dir,
+                &claude_dir.join("session-env").join(&result.id),
+                "session-env",
+            ) {
+                append_error(result, error.to_string());
             }
             history_ids.insert(result.id.clone());
         }
@@ -3348,7 +3563,10 @@ mod tests {
         assert!(!claude.join("tasks").join(id).exists());
         assert!(!claude.join("file-history").join(id).exists());
         assert!(memory.is_dir(), "project memory must not be deleted");
-        assert!(claude.join("session-env").join(id).is_dir());
+        assert!(
+            !claude.join("session-env").join(id).exists(),
+            "session-scoped session-env/<id> should be cleaned"
+        );
         assert!(claude.join("shell-snapshots").join("snapshot.sh").is_file());
 
         fs::remove_dir_all(claude).ok();
@@ -6161,6 +6379,355 @@ mod tests {
         assert_eq!(global["test-concurrent-write"], 3);
 
         drop(state);
+        fs::remove_dir_all(&codex).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn move_paginated_session_guards_history_base_parent_and_invalidates_projection_and_turn_metadata(
+    ) -> AppResult<()> {
+        use rusqlite::Connection;
+        let codex = temp_dir("move-paginated-guard-and-invalidate");
+        let old_dir = codex.join("work-old");
+        let new_dir = codex.join("work-new");
+        fs::create_dir_all(&old_dir)?;
+        fs::create_dir_all(&new_dir)?;
+        let sessions_dir = codex.join("sessions/2026/12/14");
+        fs::create_dir_all(&sessions_dir)?;
+
+        let parent_id = "01a273f9-74d5-7c13-b6b2-0b3f8482a241";
+        let child_id = "01a273f9-74d5-7c13-b6b2-0b3f8482a242";
+        let parent_rollout =
+            sessions_dir.join(format!("rollout-2026-12-14T10-00-00-{parent_id}.jsonl"));
+        let child_rollout =
+            sessions_dir.join(format!("rollout-2026-12-14T10-05-00-{child_id}.jsonl"));
+
+        let parent_content = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-14T10:00:00Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "history_mode": "paginated",
+                    "cwd": old_dir.to_string_lossy(),
+                    "model_provider": "openai"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-14T10:00:01Z",
+                "ordinal": 1,
+                "type": "turn_context",
+                "payload": {"cwd": old_dir.to_string_lossy()}
+            }),
+        );
+        let child_content = format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-14T10:05:00Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {
+                    "id": child_id,
+                    "history_mode": "paginated",
+                    "cwd": old_dir.to_string_lossy(),
+                    "model_provider": "openai",
+                    "history_base": {
+                        "thread_id": parent_id,
+                        "end_ordinal_exclusive": 2,
+                        "end_byte_offset": parent_content.len()
+                    }
+                }
+            }),
+        );
+        fs::write(&parent_rollout, &parent_content)?;
+        fs::write(&child_rollout, &child_content)?;
+
+        {
+            let state = Connection::open(codex.join("state_5.sqlite"))?;
+            state.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    rollout_path TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'cli',
+                    model_provider TEXT NOT NULL DEFAULT 'openai',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    sandbox_policy TEXT NOT NULL DEFAULT '{}',
+                    approval_mode TEXT NOT NULL DEFAULT 'on-request',
+                    tokens_used INTEGER NOT NULL DEFAULT 0,
+                    has_user_event INTEGER NOT NULL DEFAULT 1,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    archived_at INTEGER,
+                    git_sha TEXT,
+                    git_branch TEXT,
+                    git_origin_url TEXT,
+                    cli_version TEXT NOT NULL DEFAULT '',
+                    first_user_message TEXT NOT NULL DEFAULT '',
+                    agent_nickname TEXT,
+                    agent_role TEXT,
+                    memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                    model TEXT,
+                    reasoning_effort TEXT,
+                    agent_path TEXT,
+                    created_at_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    history_mode TEXT NOT NULL DEFAULT 'paginated'
+                );",
+            )?;
+            for (tid, p) in [(parent_id, &parent_rollout), (child_id, &child_rollout)] {
+                state.execute(
+                    "INSERT INTO threads (id, rollout_path, cwd, title, first_user_message, history_mode) VALUES (?1, ?2, ?3, 't', 'hi', 'paginated')",
+                    params![tid, p.to_string_lossy().as_ref(), old_dir.to_string_lossy().as_ref()],
+                )?;
+            }
+        }
+        {
+            let hist = Connection::open(codex.join("thread_history_1.sqlite"))?;
+            hist.execute_batch(
+                "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT);
+                 CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT);
+                 CREATE TABLE thread_realtime_items (thread_id TEXT, item_id TEXT);
+                 CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER, next_rollout_ordinal INTEGER);
+                 INSERT INTO thread_turns VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a242', 't1');
+                 INSERT INTO thread_items VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a242', 't1', 'i1');
+                 INSERT INTO thread_history_projection_state VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a242', 120, 2);",
+            )?;
+        }
+        {
+            let tm = Connection::open(codex.join("turn_metadata_1.sqlite"))?;
+            tm.execute_batch(
+                "CREATE TABLE turns (id INTEGER PRIMARY KEY, rollout TEXT, turn_id TEXT);
+                 CREATE TABLE facts (turn INTEGER, ordinal INTEGER, fact_index INTEGER);
+                 INSERT INTO turns VALUES (1, '01a273f9-74d5-7c13-b6b2-0b3f8482a242', 't1');
+                 INSERT INTO facts VALUES (1, 1, 0);",
+            )?;
+        }
+
+        // Moving parent referenced via history_base must be refused without modifying parent rollout.
+        let err = move_session_cwd_locked(
+            codex.to_string_lossy().into_owned(),
+            parent_id.to_string(),
+            new_dir.to_string_lossy().into_owned(),
+        )
+        .expect_err("paginated parent referenced by history_base must not be rewritten");
+        assert!(err.to_string().contains("history_base"), "{err}");
+        assert_eq!(fs::read_to_string(&parent_rollout)?, parent_content);
+
+        // Moving child (no dependents) succeeds and invalidates its projection + turn_metadata rows.
+        let report = move_session_cwd_locked(
+            codex.to_string_lossy().into_owned(),
+            child_id.to_string(),
+            new_dir.to_string_lossy().into_owned(),
+        )?;
+        assert!(report.rollout_rewritten);
+        let hist = Connection::open(codex.join("thread_history_1.sqlite"))?;
+        let hist_rows: i64 = hist.query_row(
+            "SELECT COUNT(*) FROM thread_history_projection_state WHERE thread_id = ?1",
+            [child_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(hist_rows, 0);
+        let tm = Connection::open(codex.join("turn_metadata_1.sqlite"))?;
+        let tm_turns: i64 = tm.query_row(
+            "SELECT COUNT(*) FROM turns WHERE rollout = ?1",
+            [child_id],
+            |r| r.get(0),
+        )?;
+        let tm_facts: i64 = tm.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?;
+        assert_eq!(tm_turns, 0);
+        assert_eq!(tm_facts, 0);
+
+        fs::remove_dir_all(&codex).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn load_usable_family_branches_resolves_compressed_zst_rollouts() -> AppResult<()> {
+        use rusqlite::Connection;
+        let codex = temp_dir("usable-family-branch-zst");
+        let sessions_dir = codex.join("sessions/2026/12/14");
+        fs::create_dir_all(&sessions_dir)?;
+        let id = "01a273f9-74d5-7c13-b6b2-0b3f8482a299";
+        let plain_path = sessions_dir.join(format!("rollout-2026-12-14T10-00-00-{id}.jsonl"));
+        let zst_path = sessions_dir.join(format!("rollout-2026-12-14T10-00-00-{id}.jsonl.zst"));
+        let compressed = zstd::stream::encode_all(b"{}\n".as_slice(), 3)?;
+        fs::write(&zst_path, compressed)?;
+
+        let state = Connection::open(codex.join("state_5.sqlite"))?;
+        state.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, updated_at INTEGER, created_at INTEGER);",
+        )?;
+        // DB still stores `.jsonl` path while disk has `.jsonl.zst`.
+        state.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 0, 1797242000, 1797241000)",
+            params![id, plain_path.to_string_lossy().as_ref()],
+        )?;
+
+        let usable =
+            load_usable_family_branches(&codex, &state, &[(id.to_string(), "openai".to_string())])?;
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].id, id);
+
+        drop(state);
+        fs::remove_dir_all(&codex).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn delete_codex_cleans_secondary_core_dbs_and_prod_desktop_state() -> AppResult<()> {
+        use rusqlite::Connection;
+        let codex = temp_dir("delete-codex-0178-dbs");
+        let sessions_dir = codex.join("sessions/2026/12/14");
+        fs::create_dir_all(&sessions_dir)?;
+        fs::create_dir_all(codex.join("sqlite"))?;
+        let id = "01a273f9-74d5-7c13-b6b2-0b3f8482a288";
+        let rollout = sessions_dir.join(format!("rollout-2026-12-14T10-00-00-{id}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":r"F:\work"}})
+            ),
+        )?;
+
+        {
+            let state = Connection::open(codex.join("state_5.sqlite"))?;
+            state.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);
+                 CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY);
+                 CREATE TABLE session_model_ids (session_id TEXT NOT NULL, kind TEXT NOT NULL, external_key TEXT NOT NULL);
+                 INSERT INTO threads VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288', 'sessions/2026/12/14/rollout-2026-12-14T10-00-00-01a273f9-74d5-7c13-b6b2-0b3f8482a288.jsonl');
+                 INSERT INTO thread_read_receipts VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288');
+                 INSERT INTO session_model_ids VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288', 'm', 'k');",
+            )?;
+        }
+        {
+            let tm = Connection::open(codex.join("turn_metadata_1.sqlite"))?;
+            tm.execute_batch(
+                "CREATE TABLE turns (id INTEGER PRIMARY KEY, rollout TEXT, turn_id TEXT);
+                 CREATE TABLE facts (turn INTEGER, ordinal INTEGER, fact_index INTEGER);
+                 INSERT INTO turns VALUES (1, '01a273f9-74d5-7c13-b6b2-0b3f8482a288', 'turn-1');
+                 INSERT INTO facts VALUES (1, 2, 0);",
+            )?;
+        }
+        for mem_db in ["memories_1.sqlite", "memories_v2_1.sqlite"] {
+            let conn = Connection::open(codex.join(mem_db))?;
+            conn.execute_batch(
+                "CREATE TABLE stage1_outputs (thread_id TEXT PRIMARY KEY);
+                 CREATE TABLE jobs (kind TEXT, job_key TEXT);
+                 INSERT INTO stage1_outputs VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288');
+                 INSERT INTO jobs VALUES ('stage1', '01a273f9-74d5-7c13-b6b2-0b3f8482a288');",
+            )?;
+        }
+        {
+            let q = Connection::open(codex.join("queue_1.sqlite"))?;
+            q.execute_batch(
+                "CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT);
+                 CREATE TABLE queued_thread_revisions (revision INTEGER PRIMARY KEY, thread_id TEXT);
+                 INSERT INTO queued_items VALUES ('q1', '01a273f9-74d5-7c13-b6b2-0b3f8482a288');
+                 INSERT INTO queued_thread_revisions VALUES (1, '01a273f9-74d5-7c13-b6b2-0b3f8482a288');",
+            )?;
+        }
+        {
+            let g = Connection::open(codex.join("goals_1.sqlite"))?;
+            g.execute_batch(
+                "CREATE TABLE thread_goals (thread_id TEXT PRIMARY KEY);
+                 CREATE TABLE thread_goal_continuation_deferrals (thread_id TEXT PRIMARY KEY);
+                 INSERT INTO thread_goals VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288');
+                 INSERT INTO thread_goal_continuation_deferrals VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a288');",
+            )?;
+        }
+        {
+            let prod = Connection::open(codex.join("sqlite/codex.db"))?;
+            prod.execute_batch(
+                "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT);
+                 INSERT INTO local_thread_catalog VALUES ('local', '01a273f9-74d5-7c13-b6b2-0b3f8482a288');",
+            )?;
+        }
+        {
+            let gs = Connection::open(paths::codex_global_state_sqlite_path(&codex))?;
+            gs.execute_batch(
+                "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID;",
+            )?;
+            gs.execute(
+                "INSERT INTO settings VALUES ('global', 'thread-project-assignments', ?1)",
+                [
+                    serde_json::json!({id: {"projectKind": "local", "projectId": "p1"}})
+                        .to_string(),
+                ],
+            )?;
+        }
+
+        let outcome = codex_delete::delete_codex_artifacts(&codex, id)?;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(!rollout.exists());
+
+        let state = Connection::open(codex.join("state_5.sqlite"))?;
+        assert_eq!(
+            state.query_row::<i64, _, _>("SELECT COUNT(*) FROM thread_read_receipts", [], |r| r
+                .get(0))?,
+            0
+        );
+        assert_eq!(
+            state.query_row::<i64, _, _>("SELECT COUNT(*) FROM session_model_ids", [], |r| r
+                .get(0))?,
+            0
+        );
+        drop(state);
+
+        assert_eq!(
+            Connection::open(codex.join("turn_metadata_1.sqlite"))?.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM turns",
+                [],
+                |r| r.get(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            Connection::open(codex.join("memories_v2_1.sqlite"))?.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM stage1_outputs",
+                [],
+                |r| r.get(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            Connection::open(codex.join("queue_1.sqlite"))?.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM queued_items",
+                [],
+                |r| r.get(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            Connection::open(codex.join("goals_1.sqlite"))?.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM thread_goals",
+                [],
+                |r| r.get(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            Connection::open(codex.join("sqlite/codex.db"))?.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM local_thread_catalog",
+                [],
+                |r| r.get(0)
+            )?,
+            0
+        );
+        let gs = Connection::open(paths::codex_global_state_sqlite_path(&codex))?;
+        let raw: String = gs.query_row(
+            "SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'",
+            [],
+            |r| r.get(0),
+        )?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        assert!(parsed.get(id).is_none());
+
         fs::remove_dir_all(&codex).ok();
         Ok(())
     }
