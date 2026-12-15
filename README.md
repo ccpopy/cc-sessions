@@ -6,7 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本机的会话，并支持 Antigravity（CLI 与桌面端）会话的只读查看。你可以在一个界面里查找对话、预览内容、备份恢复、移动会话目录，也可以修复部分索引和可见性问题。
+CC Sessions 是一款轻量化多 Agent 会话管理工具，统一管理本机的 Codex、Claude Code、OpenCode、Cursor 与 Antigravity（CLI / 桌面端）会话。你可以在一个界面里完成会话浏览、全文搜索、正文精修与撤销、跨 Agent 单向/双向转换、独立备份恢复、移动会话目录、Markdown 导出，以及索引与数据库残留的诊断清理。
 
 [下载最新版](https://github.com/ccpopy/cc-sessions/releases/latest) · [查看功能](#功能模块) · [进阶功能](#进阶功能) · [常见问题](#常见问题) · [开发与打包](#开发与打包)
 
@@ -34,7 +34,7 @@ CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本�
 | 导入与导出 | 生成可迁移的会话包，或导出为 Markdown | 支持 | 支持 | 支持 | 支持 | 仅 Markdown 导出 |
 | 移动会话目录 | 把会话关联到新的项目目录，并更新相关记录 | 支持 | 支持 | 支持 | 不支持 | 不支持 |
 | 归档 | 隐藏暂时不用的会话，之后可以取消归档 | 支持 | 不支持 | 支持 | 支持 | 仅只读查看已归档 |
-| 会话转换 | 创建新的可续聊会话 | 支持 | 支持 | 不支持 | 只能转出 | 不支持 |
+| 会话转换 | 创建新的可续聊会话 | 支持 | 支持 | 不支持 | 只能转出 | 只能转出 |
 | Memory 管理 | 新建、浏览、编辑、重命名和删除项目 Memory 文件 | 不接管 | 支持 | 不支持 | 不支持 | 不接管 |
 | 子代理会话 | 单独筛选由子代理产生的会话 | 支持 | 支持 | 支持 | 随主会话管理 | 支持 |
 | 会话复制与分支 | 复制完整会话，或从指定消息位置创建副本；Codex 另支持模型服务分支 | 支持 | 支持会话复制 | 支持会话复制 | 不支持 | 不支持 |
@@ -43,7 +43,7 @@ CC Sessions 用来管理 Codex、Claude Code、OpenCode 和 Cursor 保存在本�
 
 会话转换会创建新的目标会话，不修改来源文件。编辑、导入、移动、恢复和删除会写入本地数据。桌面版会在高风险操作前显示确认信息，CLI 交互菜单会要求输入 `yes`。
 
-Cursor 的会话存在一个共享数据库里，改动方式和其他工具不同，使用前请看 [Cursor 会话](#cursor-会话)。Antigravity 当前仅支持只读查看，使用说明见 [Antigravity 会话](#antigravity-会话)。
+Cursor 的会话存在一个共享数据库里，改动方式和其他工具不同，使用前请看 [Cursor 会话](#cursor-会话)。Antigravity 原生数据始终保持严格只读，支持查看、导出 Markdown 以及单向转换为 Claude Code / Codex 会话，使用说明见 [Antigravity 会话](#antigravity-会话)。
 
 ## 安装
 
@@ -73,7 +73,7 @@ Cursor 的会话存在一个共享数据库里，改动方式和其他工具不�
 
 Release 最下方的 `Source code (zip)` 和 `Source code (tar.gz)` 是 GitHub 自动生成的源码压缩包，不是桌面版安装包。
 
-第一次打开后，到设置页确认 Codex、Claude Code、OpenCode、Cursor 和 Antigravity CLI 的数据路径。应用会尝试使用默认位置，没有安装的工具可以留空。
+第一次打开后，到设置页确认 Codex、Claude Code、OpenCode、Cursor 和 Antigravity（CLI 与可选桌面端目录）的数据路径。应用会尝试使用默认位置，没有安装的工具可以留空。
 
 ### 快速开始
 
@@ -150,7 +150,7 @@ Codex 用户还可以处理切换模型服务配置后留下的旧会话，或�
 
 简洁模式是默认选项，只保留用户消息和稳定的最终答复，适合继续对话。原生模式会尝试保留工具调用、图片和过程消息，适合需要完整上下文的场景，但兼容性不如简洁模式稳定。
 
-Codex 与 Claude Code 之间可以互相转换。Cursor 只能转出，可以转成 Claude Code 或 Codex 会话继续聊，但不能把别的工具的会话转进 Cursor——Cursor 的编辑器内会话没有命令行入口，转进去也没法打开。
+Codex 与 Claude Code 之间可以互相转换。Cursor 与 Antigravity 主会话只能转出，可以转成 Claude Code 或 Codex 会话继续聊（支持简洁模式与保留工具调用、图片附件的原生模式），但不能反向写入原生库——Cursor 编辑器内会话没有命令行入口，Antigravity 原生数据库也始终保持严格只读。
 
 转换始终创建新会话，不会修改来源文件。OpenCode 暂不参与格式转换。
 
@@ -180,10 +180,11 @@ Cursor 的会话不是一个会话一个文件，而是全部存在 `state.vscdb
 
 ### Antigravity 会话
 
-CC Sessions 支持以只读方式同时扫描 Antigravity CLI（默认 `~/.gemini/antigravity-cli`）与 Antigravity 桌面端（默认 `~/.gemini/antigravity`）的会话记录，并在同 ID 重复时保留最新一条。
+CC Sessions 支持以严格只读方式同时扫描 Antigravity CLI（默认 `~/.gemini/antigravity-cli`）与 Antigravity 桌面端（默认 `~/.gemini/antigravity`，可在设置页「Antigravity 桌面端目录」或命令行 `--antigravity-app-dir` 单独指定）的会话记录，并在同 ID 重复时保留最新一条。
 
-- **仅只读查看**：支持会话列表（时间/项目/大小/子会话/已归档视图）、对话与思考过程预览、图片附件查看、提示词时间线、全文搜索、Markdown 导出及统计分析；不支持编辑、重命名、归档修改、目录迁移、备份、导出会话包或删除。
-- **续聊命令**：来自 `agy` CLI 目录的会话会生成 `agy --conversation <id>` 续聊命令并可一键复制；桌面端会话没有独立命令行恢复入口，不展示复制续聊按钮。
+- **只读查看与多端展示**：支持会话列表（时间/项目/大小/子会话/已归档视图，展示 `CLI` / `桌面端` 来源徽章、步数与子会话昵称）、对话与思考过程预览、工具返回图片与本地附件查看、子会话总览、提示词时间线、流式全文搜索、Markdown 导出及统计分析；不支持编辑、重命名、归档修改、目录迁移、备份、导出会话包或删除。
+- **单向转出（`→ Claude Code / Codex`）**：支持将 Antigravity 主会话单向转换为 Claude Code 或 Codex 会话（支持 `simple` 简洁续聊与 `native` 原生工具/图片模式，子会话不支持转换），转换期间 Antigravity 源目录始终保持严格只读。
+- **续聊命令**：来自 `agy` CLI 的主会话会生成 `agy --resume <id>` 续聊命令并可一键复制；桌面端会话与子会话没有独立命令行恢复入口，不展示复制续聊按钮。
 - **历史格式限制**：依赖 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（或 `transcript.jsonl`）读取完整明文对话，早期无 JSONL 日志的 `.pb` 二进制会话会在列表中自动跳过。
 
 ### 统计
@@ -192,7 +193,7 @@ CC Sessions 支持以只读方式同时扫描 Antigravity CLI（默认 `~/.gemin
 
 ### 修复工具
 
-修复前可以打开“仅预览”，先查看将要发生的变化。
+修复前可以打开“效果预览”，先查看将要发生的变化。
 
 | 工具 | 适用情况 | 会不会改正文 |
 | --- | --- | --- |
@@ -244,16 +245,18 @@ chmod +x cc-sessions
 | 按项目查看会话 | `cc-sessions --provider codex projects` |
 | 预览会话 | `cc-sessions preview <会话文件> --limit 40` |
 | 查看完整事件 | `cc-sessions preview <会话文件> --mode all --limit 40` |
+| 导出会话为 Markdown | `cc-sessions --provider antigravity export-markdown --id <session-id> --out ./session.md` |
 | 创建备份 | `cc-sessions backup create --backup-dir ./backups --id <session-id> --name my-backup` |
 | 导出会话包 | `cc-sessions bundle export --out-dir ./bundles --id <session-id>` |
 | 导入 OpenCode 会话包 | `cc-sessions --provider opencode bundle import --src-dir ./bundles --mode overwrite --strict` |
 | 把 Cursor 会话转成 Claude Code | `cc-sessions --provider cursor convert <定位符> --to claude` |
+| 把 Antigravity 主会话转成 Claude / Codex | `cc-sessions --provider antigravity convert --id <session-id> --to claude` |
 | 检查 Codex 索引问题 | `cc-sessions repair diagnose --json` |
 | 诊断 Cursor 数据库残留 | `cc-sessions repair cursor-residue` |
 | 清理 Cursor 数据库残留 | `cc-sessions repair cursor-residue --prune --kinds orphan_records,orphan_blobs --dry-run` |
 | 启动本地 Web UI | `cc-sessions webui --host 127.0.0.1 --port 17888` |
 
-CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--codex-sqlite-dir`、`--claude-dir`、`--opencode-dir`、`--cursor-dir` 或 `--antigravity-dir`。
+CLI 默认读取与桌面版相同的数据位置。需要指定其他目录时，可以使用 `--codex-dir`、`--codex-sqlite-dir`、`--claude-dir`、`--opencode-dir`、`--cursor-dir`、`--antigravity-dir` 或 `--antigravity-app-dir`。对于 Antigravity，`preview`、`meta`、`convert` 和 `export-markdown` 既支持传入 `--id <session-id>` 或定位符，也支持直接传入明文 `transcript_full.jsonl` / `transcript.jsonl` 路径。
 
 清理 Cursor 残留时，`--kinds` 必须自己写明要清哪几类，去掉 `--dry-run` 才会真正执行。可选类别是 `empty_sessions`、`orphan_records`、`orphan_blobs`、`orphan_subagents`、`missing_project`，后两类会丢对话。Cursor 的会话没有单独的文件路径，`convert` 和 `preview` 需要的定位符可以用 `cc-sessions --provider cursor --json list` 从 `rollout_path` 字段取。
 
@@ -271,7 +274,7 @@ cc-sessions --codex-dir "\\wsl.localhost\Ubuntu\home\me\.codex" list
 
 `--codex-dir` 始终填写 Codex 数据根目录（例如 `~/.codex`），不要因为数据库在 `~/.codex/sqlite/state_5.sqlite` 就改填 `~/.codex/sqlite`。会话文件、`config.toml` 和索引仍从数据根目录读取。
 
-数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME` 或 CC Sessions 设置/命令行传入的 `--codex-sqlite-dir`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；若非 WSL 本地目录下同时存在活跃的根目录数据库和长期未使用的旧 `sqlite/` 副本，会自动优先使用较新的根目录数据库并给出可切换/关闭的提示条；若仍无法区分或属于 WSL 路径，界面会直接列出候选数据库供一键选择（保存在 CC Sessions 自身设置中，无需改动 `config.toml`），也支持在 `config.toml` 中设置 `sqlite_home`。不会自动移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
+数据库位置优先读取该根目录 `config.toml` 的 `sqlite_home`，其次是当前进程的 `CODEX_SQLITE_HOME` 或 CC Sessions 设置/命令行传入的 `--codex-sqlite-dir`。未显式指定时，支持根目录和 `sqlite/` 子目录两种布局；若非 WSL 本地目录下同时存在根目录与 `sqlite/` 两份 `state_5.sqlite`，应用会以**零副作用只读 SQLite 内容指纹**自动比对活跃度（依次核验 `backfill_state` 状态、`_sqlx_migrations` 架构版本、`threads` 最新活跃时间、`sqlite/codex.db` 本地目录命中率与文件时间回退，全程不触碰 `-shm`），自动优先选择活跃库并给出可切换/关闭的提示条；若仍无法区分或属于 WSL 路径，界面会直接列出候选数据库供一键选择（保存在 CC Sessions 自身设置中，无需改动 `config.toml`），也支持在 `config.toml` 中设置 `sqlite_home`。不会自动移动数据库或创建空库。配置文件里的相对路径以该配置文件所在目录为基准。此解析不替代 Codex 的完整托管/项目配置加载。
 
 Windows 可通过上述 WSL UNC 路径浏览数据，但服务商迁移和原生会话分支需要在同一个 WSL 发行版里运行 Linux 版 CC Sessions 与 Linux 版 Codex。Windows 版不会调用本机 Codex 去恢复 Linux 工作目录。若 WSL 中没有可运行的 `codex`，需先准备 Linux 版 Codex CLI 并确保 `codex --version` 正常，然后运行：
 
@@ -293,7 +296,7 @@ export CODEX_SQLITE_HOME="/home/<WSL用户名>/.codex/sqlite"
 
 在浏览器打开终端显示的本地地址，确认列出的会话正确后，再执行服务商迁移。迁移启动的原生进程使用同一个 SQLite 目录，不会改写用户的 `config.toml`。
 
-Codex 0.167.1 的服务商兼容迁移仅支持已关闭、未被原生进程持锁的 paginated 会话，包括普通、zstd 和 history_base 继承历史。操作会先备份，再由原生 Codex 保存目标服务商设置，成功前校验数据库与历史中的有效设置一致；不修改会话 ID、不新建分支。legacy 历史、未知版本或已加载会话不会使用此兼容写入。详细复现与验证范围见 [`scripts/provider-migration-validation.md`](scripts/provider-migration-validation.md)。
+Codex 0.167.1 及更高版本的服务商兼容迁移仅支持已关闭、未被原生进程持锁的 paginated 会话，包括普通、zstd 和 history_base 继承历史。操作会先备份，再由原生 Codex 保存目标服务商设置，成功前校验数据库与历史中的有效设置一致；不修改会话 ID、不新建分支。legacy 历史、未知版本或已加载会话不会使用此兼容写入。详细复现与验证范围见 [`scripts/provider-migration-validation.md`](scripts/provider-migration-validation.md)。
 
 ### 自带网页界面
 
@@ -315,6 +318,7 @@ WSL2 通常可以通过 `http://localhost:17888` 访问。Web UI 仅允许回环
 | --- | --- | --- |
 | 全局 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>K</kbd> | 聚焦搜索框 |
 | 全局 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>B</kbd> | 展开或收起侧边栏 |
+| 全局 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>,</kbd> | 打开设置 |
 | 全局 | <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> | 切换明暗主题 |
 | 会话列表 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> | 删除已选会话 |
 | 会话预览 | <kbd>Home</kbd> | 回到已加载内容顶部 |
@@ -480,7 +484,7 @@ CLI 的 `repair clone` 和 `repair batch-clone` 未指定 `--strategy` 时默认
 <details>
 <summary>修复功能会改写会话正文吗？</summary>
 
-Codex 修复主要处理本地索引和列表可见性，不会重写对话正文，也不能恢复已经删除的会话文件。Claude Code 的列表可见性修复可能会在文件末尾补充标题记录，执行前可以先打开“仅预览”查看报告。
+Codex 修复主要处理本地索引和列表可见性，不会重写对话正文，也不能恢复已经删除的会话文件。Claude Code 的列表可见性修复可能会在文件末尾补充标题记录，执行前可以先打开“效果预览”查看报告。
 
 </details>
 
