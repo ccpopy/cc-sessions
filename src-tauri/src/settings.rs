@@ -210,12 +210,20 @@ pub fn sync_codex_sqlite_override(settings: &Settings) {
     );
 }
 
+pub fn sync_antigravity_app_dir_override(settings: &Settings) {
+    let app_dir = settings.antigravity_app_dir.trim();
+    crate::antigravity_sessions::set_app_dir_override(
+        (!app_dir.is_empty()).then(|| Path::new(app_dir)),
+    );
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub fn get_settings(app: tauri::AppHandle) -> AppResult<Settings> {
     let file = config_file(&app)?;
     let settings = read_settings_file(&file)?;
     sync_codex_sqlite_override(&settings);
+    sync_antigravity_app_dir_override(&settings);
     Ok(settings)
 }
 
@@ -225,6 +233,7 @@ pub fn save_settings(app: tauri::AppHandle, settings: Settings) -> AppResult<()>
     let file = config_file(&app)?;
     write_settings_file(&file, &settings)?;
     sync_codex_sqlite_override(&settings);
+    sync_antigravity_app_dir_override(&settings);
     Ok(())
 }
 
@@ -343,18 +352,14 @@ pub fn validate_cursor_dir(path: String) -> AppResult<DirValidation> {
     })
 }
 
-/// Antigravity 同时扫描 CLI（`~/.gemini/antigravity-cli`）与 App（`~/.gemini/antigravity`）两处存储。
+/// 仅校验单个 Antigravity 数据目录本身（CLI 目录或桌面端目录各自独立校验），
+/// 不合并另一端目录，也不触发 transcript 全文扫描。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn validate_antigravity_dir(path: String) -> AppResult<DirValidation> {
-    let cli_dir = PathBuf::from(&path);
-    let app_dir = paths::default_antigravity_app_dir();
-    let has_state_db = cli_dir.join("conversation_summaries.db").is_file()
-        || app_dir.join("conversation_summaries.db").is_file();
-    let count = crate::antigravity_sessions::validate_data_dir(&cli_dir, &app_dir)?;
+    let dir = PathBuf::from(path.trim());
+    let (valid, has_state_db, count) = crate::antigravity_sessions::validate_single_dir(&dir)?;
     Ok(DirValidation {
-        valid: count > 0
-            || crate::antigravity_sessions::has_store_data(&cli_dir)
-            || crate::antigravity_sessions::has_store_data(&app_dir),
+        valid,
         has_state_db,
         has_sessions: count > 0,
         threads_count: count,
@@ -556,6 +561,38 @@ mod tests {
 
         assert!(!restored.preview_only_messages);
         assert!(!restored.preview_collapse_process);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn validate_antigravity_dir_does_not_false_positive_and_defaults_app_dir() -> AppResult<()> {
+        let root = temp_dir("antigravity-single-dir");
+        fs::create_dir_all(&root)?;
+
+        let missing = root.join("missing");
+        let validation = validate_antigravity_dir(missing.to_string_lossy().into_owned())?;
+        assert!(!validation.valid);
+        assert!(!validation.has_state_db);
+        assert!(!validation.has_sessions);
+        assert_eq!(validation.threads_count, 0);
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty)?;
+        let empty_val = validate_antigravity_dir(empty.to_string_lossy().into_owned())?;
+        assert!(!empty_val.valid);
+        assert_eq!(empty_val.threads_count, 0);
+
+        let file = root.join("settings.json");
+        let mut legacy = serde_json::to_value(Settings::default())?;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("antigravity_app_dir");
+        fs::write(&file, serde_json::to_vec(&legacy)?)?;
+        let restored = read_settings_file(&file)?;
+        assert_eq!(restored.antigravity_app_dir, "");
+
         fs::remove_dir_all(root)?;
         Ok(())
     }

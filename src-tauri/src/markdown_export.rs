@@ -147,13 +147,24 @@ pub fn export_session_markdown(
         });
         if !options.include_tools
             && !options.include_reasoning
-            && matches!(provider.as_deref().unwrap_or("codex"), "codex" | "claude")
-            && (provider.as_deref() == Some("claude")
+            && matches!(
+                provider.as_deref().unwrap_or("codex"),
+                "codex" | "claude" | "antigravity"
+            )
+            && (provider.as_deref() != Some("codex")
                 || !crate::logical_history::is_paginated(&source)?)
         {
+            let antigravity_store = if provider.as_deref() == Some("antigravity") {
+                crate::antigravity_sessions::decode_locator(&rollout_path)
+                    .ok()
+                    .map(|loc| loc.store)
+            } else {
+                None
+            };
             let result = stream_conversation_export(
                 provider.as_deref().unwrap_or("codex"),
                 &source,
+                antigravity_store.as_deref(),
                 output,
                 expected_output.as_ref(),
                 &header,
@@ -249,6 +260,7 @@ fn validate_markdown_destination(source: &Path, output: &Path) -> AppResult<()> 
                 "opencode.db",
                 "state.vscdb",
                 "store.db",
+                "conversation_summaries.db",
             ] {
                 let protected = parent.join(name);
                 if protected.is_file() && same_file::is_same_file(&protected, output)? {
@@ -267,6 +279,7 @@ fn validate_markdown_destination(source: &Path, output: &Path) -> AppResult<()> 
 fn stream_conversation_export(
     provider: &str,
     source: &Path,
+    antigravity_store: Option<&str>,
     output: &Path,
     expected_output: Option<&crate::atomic_file::FileFingerprint>,
     header: &MarkdownExportHeader,
@@ -295,7 +308,11 @@ fn stream_conversation_export(
         };
         let mut first_user = None;
         let mut line = Vec::new();
-        let mut index = 0;
+        let mut index = 0usize;
+        let mut ag_event_idx = 0usize;
+        let mut ag_pending_tools = std::collections::VecDeque::new();
+        let mut ag_step_events = Vec::with_capacity(8);
+        let ag_store = antigravity_store.unwrap_or("app");
         let mut written = 0u64;
         let mut body_end = 0u64;
         let mut canonical = false;
@@ -322,6 +339,57 @@ fn stream_conversation_export(
             index += 1;
             let text = std::str::from_utf8(&line)
                 .map_err(|error| AppError::Other(format!("会话不是有效 UTF-8: {error}")))?;
+            if provider == "antigravity" {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let header_prefix = crate::antigravity_sessions::scan_header_prefix(trimmed);
+                if crate::antigravity_sessions::is_fast_skippable_generic_line(header_prefix) {
+                    let _ = ag_pending_tools.pop_front();
+                    ag_event_idx += 1;
+                    continue;
+                }
+                let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                ag_step_events.clear();
+                crate::antigravity_sessions::expand_step_value(
+                    &raw,
+                    position,
+                    ag_store,
+                    &mut ag_event_idx,
+                    &mut ag_pending_tools,
+                    &mut ag_step_events,
+                );
+                for event in ag_step_events.drain(..) {
+                    let Segment::Message { role, text, .. } = segment(&event) else {
+                        continue;
+                    };
+                    excerpt.total_message_count += 1;
+                    if selected
+                        .as_ref()
+                        .is_some_and(|indices| !indices.contains(&event.index))
+                        || !within_time_range(&event.timestamp, options)
+                    {
+                        continue;
+                    }
+                    excerpt.message_count += 1;
+                    if role == "user" && first_user.is_none() {
+                        first_user = Some(text.clone());
+                    }
+                    let chunk = render_message_chunk(role, text, &event.timestamp);
+                    body_end = written + chunk.trim_end().len() as u64;
+                    writer.write_all(chunk.as_bytes())?;
+                    writer.write_all(b"\n\n")?;
+                    written += chunk.len() as u64 + 2;
+                    crate::operation_metrics::record(|c| {
+                        c.write_bytes += chunk.len() as u64 + 2;
+                        c.spool_bytes += chunk.len() as u64 + 2;
+                    });
+                }
+                continue;
+            }
             let Ok(raw) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
@@ -902,8 +970,18 @@ fn collect_claude_tool_results(raw: &Value, content: Option<&Value>) -> Vec<Tool
                 content
             };
             let (text, truncated) = limited_output_text(display_content);
-            let has_image =
-                value_has_image(content) || metadata.as_ref().is_some_and(value_has_image);
+            let has_image = value_has_image(content)
+                || metadata.as_ref().is_some_and(value_has_image)
+                || raw
+                    .pointer("/antigravity/media")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item.get("mime_type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|mime| mime.starts_with("image/"))
+                        })
+                    });
             ToolResult {
                 call_id,
                 text,
@@ -1372,8 +1450,18 @@ fn patch_event_result(
 fn claude_file_changes(call: &ToolCall, result: &ToolResult) -> Vec<FileChange> {
     let metadata = result.metadata.as_ref();
     let path = metadata
-        .and_then(|value| string_field(value, &["filePath", "file_path", "path"]))
-        .or_else(|| string_field(&call.input, &["file_path", "filePath", "path"]));
+        .and_then(|value| {
+            string_field(
+                value,
+                &["filePath", "file_path", "path", "Path", "TargetFile"],
+            )
+        })
+        .or_else(|| {
+            string_field(
+                &call.input,
+                &["file_path", "filePath", "path", "Path", "TargetFile"],
+            )
+        });
     let Some(path) = path else {
         return Vec::new();
     };
@@ -1393,11 +1481,12 @@ fn claude_file_changes(call: &ToolCall, result: &ToolResult) -> Vec<FileChange> 
         .and_then(|value| value.get("type"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if result_type == "create" {
+    let tool_lower = call.name.to_ascii_lowercase();
+    if result_type == "create" || matches!(tool_lower.as_str(), "write_file" | "write_to_file") {
         let content = metadata
             .and_then(|value| value.get("content"))
             .and_then(Value::as_str)
-            .or_else(|| call.input.get("content").and_then(Value::as_str))
+            .or_else(|| string_field_value(&call.input, &["content", "Content", "CodeContent"]))
             .unwrap_or("");
         let (content, truncated) = limit_export_text(content);
         return vec![FileChange {
@@ -1410,9 +1499,79 @@ fn claude_file_changes(call: &ToolCall, result: &ToolResult) -> Vec<FileChange> 
         }];
     }
 
-    if call.name.eq_ignore_ascii_case("edit") {
-        let old = string_field_value(&call.input, &["old_string", "oldString"]);
-        let new = string_field_value(&call.input, &["new_string", "newString"]);
+    if matches!(
+        tool_lower.as_str(),
+        "edit" | "edit_file" | "replace_file_content" | "multi_replace_file_content"
+    ) {
+        if let Some(edits) = call
+            .input
+            .get("Edits")
+            .or_else(|| call.input.get("edits"))
+            .or_else(|| call.input.get("ReplacementChunks"))
+            .and_then(Value::as_array)
+        {
+            let mut hunks = Vec::new();
+            for edit in edits {
+                let old = string_field_value(
+                    edit,
+                    &[
+                        "Target",
+                        "target",
+                        "TargetContent",
+                        "old_string",
+                        "oldString",
+                    ],
+                );
+                let new = string_field_value(
+                    edit,
+                    &[
+                        "Replacement",
+                        "replacement",
+                        "ReplacementContent",
+                        "new_string",
+                        "newString",
+                    ],
+                );
+                if let (Some(old), Some(new)) = (old, new) {
+                    hunks.push(format!(
+                        "{}\n{}",
+                        prefix_diff_lines('-', old),
+                        prefix_diff_lines('+', new)
+                    ));
+                }
+            }
+            if !hunks.is_empty() {
+                let (diff, truncated) = limit_export_text(&hunks.join("\n@@ ... @@\n"));
+                return vec![FileChange {
+                    kind: FileChangeKind::Update,
+                    path,
+                    move_to: None,
+                    diff,
+                    content: String::new(),
+                    truncated,
+                }];
+            }
+        }
+        let old = string_field_value(
+            &call.input,
+            &[
+                "old_string",
+                "oldString",
+                "Target",
+                "target",
+                "TargetContent",
+            ],
+        );
+        let new = string_field_value(
+            &call.input,
+            &[
+                "new_string",
+                "newString",
+                "Replacement",
+                "replacement",
+                "ReplacementContent",
+            ],
+        );
         if let (Some(old), Some(new)) = (old, new) {
             let fallback = format!(
                 "{}\n{}",
@@ -3314,6 +3473,118 @@ mod tests {
         assert_eq!(report.total_message_count, 2);
         assert!(report.markdown.contains("question"));
         assert!(report.markdown.contains("answer"));
+        Ok(())
+    }
+
+    #[test]
+    fn streams_antigravity_markdown_and_renders_pascal_case_file_diffs() -> AppResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-ag-md-export-{}-{}",
+            std::process::id(),
+            crate::repair::new_session_id()
+        ));
+        let logs = root
+            .join("brain")
+            .join("ag-md-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs)?;
+        let transcript = logs.join("transcript_full.jsonl");
+        let huge_generic = "x".repeat(200 * 1024);
+        let lines = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T00:00:00Z",
+                "content": "<USER_REQUEST>\nModify app.rs and add config.json\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "/work/app.rs",
+                            "Target": "fn old() {}",
+                            "Replacement": "fn updated() {}"
+                        }
+                    },
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "Path": "/work/config.json",
+                            "Content": "{\"ok\":true}"
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-01T00:00:02Z",
+                "content": huge_generic
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-12-01T00:00:03Z",
+                "content": "created config.json"
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:04Z",
+                "content": "Changes complete."
+            }),
+        ];
+        fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )?;
+        let locator = crate::antigravity_sessions::encode_locator(
+            &crate::antigravity_sessions::SessionLocator {
+                store: "app".into(),
+                root: root.to_string_lossy().into_owned(),
+                transcript: transcript.to_string_lossy().into_owned(),
+                session: "ag-md-1".into(),
+            },
+        )?;
+
+        let out_md = root.join("streamed.md");
+        let streamed = export_session_markdown(
+            Some("antigravity".into()),
+            locator.clone(),
+            Some(out_md.to_string_lossy().into_owned()),
+            header(),
+            default_options(),
+        )?;
+        assert_eq!(streamed.message_count, 2);
+        assert_eq!(streamed.total_message_count, 2);
+        let written = fs::read_to_string(&out_md)?;
+        assert!(written.contains("Modify app.rs and add config.json"));
+        assert!(written.contains("Changes complete."));
+
+        let mut with_tools = default_options();
+        with_tools.include_tools = true;
+        let full = export_session_markdown(
+            Some("antigravity".into()),
+            locator,
+            None,
+            header(),
+            with_tools,
+        )?;
+        assert!(full.markdown.contains("-fn old() {}"));
+        assert!(full.markdown.contains("+fn updated() {}"));
+        assert!(full.markdown.contains("{\"ok\":true}"));
+
+        fs::remove_dir_all(root).ok();
         Ok(())
     }
 }

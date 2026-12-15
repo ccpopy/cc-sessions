@@ -3,10 +3,12 @@ use std::io::{self, Write};
 
 use cc_session_manager_lib::models::{
     BackupSummary, BundleExportTarget, BundleListItem, ConvertReport, DeleteTarget, ExportReport,
-    ImportMode, PreviewEvent, ProjectGroup, ProviderDirs, SessionSummary, SwitchStrategy,
+    ImportMode, MarkdownExportHeader, MarkdownExportOptions, PreviewEvent, ProjectGroup,
+    ProviderDirs, SessionSummary, SwitchStrategy,
 };
 use cc_session_manager_lib::{
-    backup, bundle, convert, family, paths, repair, rollout, sessions, settings, stats,
+    antigravity_sessions, backup, bundle, convert, family, markdown_export, paths, repair, rollout,
+    sessions, settings, stats,
 };
 
 type MenuResult<T> = Result<T, String>;
@@ -57,11 +59,14 @@ struct MenuContext {
     opencode_dir: String,
     cursor_dir: String,
     antigravity_dir: String,
+    antigravity_app_dir: String,
     family_lock: family::FamilyLock,
 }
 
 impl MenuContext {
     fn dirs(&self) -> ProviderDirs {
+        let app_dir = (!self.antigravity_app_dir.trim().is_empty())
+            .then(|| self.antigravity_app_dir.trim().to_string());
         ProviderDirs {
             codex_dir: self.codex_dir.clone(),
             claude_dir: Some(self.claude_dir.clone()),
@@ -69,7 +74,7 @@ impl MenuContext {
             cursor_dir: Some(self.cursor_dir.clone()),
             cursor_agent_dir: None,
             antigravity_dir: Some(self.antigravity_dir.clone()),
-            antigravity_app_dir: None,
+            antigravity_app_dir: app_dir,
         }
     }
 }
@@ -81,6 +86,7 @@ pub fn run(
     opencode_dir: String,
     cursor_dir: String,
     antigravity_dir: String,
+    antigravity_app_dir: String,
 ) -> MenuResult<()> {
     let mut ctx = MenuContext {
         provider,
@@ -89,6 +95,7 @@ pub fn run(
         opencode_dir,
         cursor_dir,
         antigravity_dir,
+        antigravity_app_dir,
         family_lock: family::FamilyLock::default(),
     };
 
@@ -371,7 +378,24 @@ fn browse_sessions(
                 compact(&session.id, 12),
                 compact(&session.title, 64)
             );
-            println!("    {}", compact(&session.cwd, 90));
+            if provider == "antigravity" {
+                let tag = match session.source.as_deref() {
+                    Some("cli") => "[CLI]",
+                    Some("app") => "[App]",
+                    Some(src) if src.starts_with("parent:") => "[子会话]",
+                    _ => "[App]",
+                };
+                let model = session.model.as_deref().unwrap_or("-");
+                println!(
+                    "    {}  {}步  {}  {}",
+                    tag,
+                    session.logs_count,
+                    model,
+                    compact(&session.cwd, 70)
+                );
+            } else {
+                println!("    {}", compact(&session.cwd, 90));
+            }
         }
         let allow_delete = provider != "antigravity";
         if allow_delete {
@@ -490,7 +514,7 @@ fn session_action_menu(
     session: SessionSummary,
 ) -> MenuResult<SessionActionResult> {
     if provider == "antigravity" {
-        return readonly_session_action_menu(provider, session);
+        return readonly_session_action_menu(ctx, provider, session);
     }
     if matches!(provider, "opencode" | "cursor") {
         return simple_session_action_menu(ctx, provider, session);
@@ -564,37 +588,58 @@ fn session_action_menu(
     }
 }
 
-/// Antigravity 仅支持只读查看、元信息与 resume 命令展示。
+/// Antigravity 仅支持只读查看、元信息、Markdown 导出、单向转换与 CLI 主会话续聊命令展示。
 fn readonly_session_action_menu(
+    ctx: &MenuContext,
     provider: &str,
     session: SessionSummary,
 ) -> MenuResult<SessionActionResult> {
+    let source_label = match session.source.as_deref() {
+        Some("cli") => "CLI",
+        Some("app") => "桌面端",
+        Some(src) if src.starts_with("parent:") => "子会话",
+        _ => "桌面端",
+    };
+    let steps_text = session.logs_count.to_string();
+    let model_text = session.model.as_deref().unwrap_or("-");
+    let conversion_suffix = if sessions::session_is_subagent(&session) {
+        "（子会话不支持）"
+    } else {
+        ""
+    };
     loop {
         print_header(
             &format!("{} 会话操作（只读）", provider_label(provider)),
             &[
                 ("ID", session.id.as_str()),
+                ("来源", source_label),
+                ("模型", model_text),
+                ("步数", steps_text.as_str()),
                 ("标题", session.title.as_str()),
                 ("目录", session.cwd.as_str()),
             ],
         );
         println!("1. 预览会话内容");
         println!("2. 查看元信息");
+        println!("3. 导出 Markdown");
+        println!("4. 转换为 Claude / Codex 会话{conversion_suffix}");
         if !session.resume_command.trim().is_empty() {
-            println!("3. 显示 resume 命令");
+            println!("5. 显示 resume 命令");
         }
-        println!("4. 返回上一层");
-        println!("5. 返回主菜单");
+        println!("6. 返回上一层");
+        println!("7. 返回主菜单");
         println!("0. 退出");
 
         match prompt("请选择: ")?.as_str() {
             "1" => preview_session(provider, &session)?,
             "2" => show_session_meta(provider, &session)?,
-            "3" if !session.resume_command.trim().is_empty() => {
+            "3" => export_markdown_for_session(provider, &session)?,
+            "4" => convert_antigravity_session(ctx, &session)?,
+            "5" if !session.resume_command.trim().is_empty() => {
                 show_resume_command(provider, &session)?
             }
-            "4" => return Ok(SessionActionResult::Back),
-            "5" => return Ok(SessionActionResult::Main),
+            "6" => return Ok(SessionActionResult::Back),
+            "7" => return Ok(SessionActionResult::Main),
             "0" => return Ok(SessionActionResult::Exit),
             _ => {
                 println!("无效选择。");
@@ -602,6 +647,87 @@ fn readonly_session_action_menu(
             }
         }
     }
+}
+
+fn export_markdown_for_session(provider: &str, session: &SessionSummary) -> MenuResult<()> {
+    let default_name = format!("{}-{}.md", provider, compact(&session.id, 16));
+    let out_path = prompt_default("导出 Markdown 文件路径 (.md)", &default_name)?;
+    let include_tools = confirm_default_no("是否包含工具调用与返回详情？")?;
+    let include_reasoning = confirm_default_no("是否包含模型推理过程？")?;
+    let header = MarkdownExportHeader {
+        title: session.title.clone(),
+        session_id: session.id.clone(),
+        provider: session.provider.clone(),
+        model: session.model.clone(),
+        reasoning_effort: session.reasoning_effort.clone(),
+        cwd: session.cwd.clone(),
+        created_at: session.created_at,
+        updated_at: session.updated_at,
+        tokens_used: session.tokens_used,
+        resume_command: session.resume_command.clone(),
+    };
+    let options = MarkdownExportOptions {
+        include_front_matter: true,
+        include_reasoning,
+        include_tools,
+        ai_handoff_preamble: false,
+        selected_indices: None,
+        time_from: None,
+        time_to: None,
+    };
+    let report = markdown_export::export_session_markdown(
+        Some(provider.to_string()),
+        session.rollout_path.clone(),
+        Some(out_path),
+        header,
+        options,
+    )
+    .map_err(to_string)?;
+    println!(
+        "已导出 Markdown: {}（{} 条对话，{} 字节）",
+        report.out_path.as_deref().unwrap_or(""),
+        report.message_count,
+        report.bytes
+    );
+    pause()?;
+    Ok(())
+}
+
+fn convert_antigravity_session(ctx: &MenuContext, session: &SessionSummary) -> MenuResult<()> {
+    if sessions::session_is_subagent(session) {
+        println!("Antigravity 子会话暂不支持转换，请选择主会话。");
+        return pause().map(|_| ());
+    }
+    println!("1. Claude Code");
+    println!("2. Codex");
+    let target_provider = match prompt("请选择目标 Agent [1]: ")?.as_str() {
+        "" | "1" => "claude",
+        "2" => "codex",
+        _ => return Err("无效目标 Agent。".to_string()),
+    };
+    println!("1. 简洁续聊（推荐）");
+    println!("2. 原生{}（实验）", provider_label(target_provider));
+    let mode = conversion_mode_from_choice(&prompt("请选择转换模式 [1]: ")?)?;
+    println!(
+        "将新建一个 {} 会话，原 Antigravity 会话保持只读不修改。",
+        provider_label(target_provider)
+    );
+    if !confirm_default_no("确认开始转换？")? {
+        println!("已取消。");
+        return pause().map(|_| ());
+    }
+    let report = convert::convert_session_with_target(
+        ctx.dirs(),
+        "antigravity".to_string(),
+        Some(target_provider.to_string()),
+        session.rollout_path.clone(),
+        Some(mode.to_string()),
+        &ctx.family_lock,
+    )
+    .map_err(to_string)?;
+    print_convert_report(&report);
+    pause()?;
+    Ok(())
 }
 
 /// 不支持消息级编辑与格式转换的 provider 共用这一套动作菜单。
@@ -2254,8 +2380,9 @@ fn settings_menu(ctx: &mut MenuContext) -> MenuResult<Flow> {
         println!("5. 修改本次运行的 OpenCode 目录");
         println!("6. 修改本次运行的 Cursor 目录");
         println!("7. 修改本次运行的 Antigravity CLI 目录");
-        println!("8. 返回上一层");
-        println!("9. 返回主菜单");
+        println!("8. 修改本次运行的 Antigravity 桌面端目录");
+        println!("9. 返回上一层");
+        println!("10. 返回主菜单");
         println!("0. 退出");
 
         match prompt("请选择: ")?.as_str() {
@@ -2276,8 +2403,15 @@ fn settings_menu(ctx: &mut MenuContext) -> MenuResult<Flow> {
             "7" => {
                 ctx.antigravity_dir = prompt_default("Antigravity CLI 目录", &ctx.antigravity_dir)?;
             }
-            "8" => return Ok(Flow::Back),
-            "9" => return Ok(Flow::Main),
+            "8" => {
+                let current_app = antigravity_sessions::resolve_app_dir(&ctx.antigravity_app_dir)
+                    .to_string_lossy()
+                    .into_owned();
+                ctx.antigravity_app_dir =
+                    prompt_default("Antigravity 桌面端目录（留空自动检测）", &current_app)?;
+            }
+            "9" => return Ok(Flow::Back),
+            "10" => return Ok(Flow::Main),
             "0" => return Ok(Flow::Exit),
             _ => {
                 println!("无效选择。");
@@ -2294,6 +2428,10 @@ fn settings_defaults() -> MenuResult<()> {
     println!("opencode_dir           {}", defaults.opencode_dir);
     println!("cursor_dir             {}", defaults.cursor_dir);
     println!("antigravity_dir        {}", defaults.antigravity_dir);
+    println!(
+        "antigravity_app_dir    {}（留空自动检测）",
+        paths::default_antigravity_app_dir().to_string_lossy()
+    );
     println!("backup_dir             {}", defaults.backup_dir);
     println!("refresh_interval_ms    {}", defaults.refresh_interval_ms);
     pause()?;
@@ -2305,27 +2443,35 @@ fn settings_validate(ctx: &MenuContext) -> MenuResult<()> {
     let claude = settings::validate_claude_dir(ctx.claude_dir.clone()).map_err(to_string)?;
     let opencode = settings::validate_opencode_dir(ctx.opencode_dir.clone()).map_err(to_string)?;
     let cursor = settings::validate_cursor_dir(ctx.cursor_dir.clone()).map_err(to_string)?;
-    let antigravity =
+    let antigravity_cli =
         settings::validate_antigravity_dir(ctx.antigravity_dir.clone()).map_err(to_string)?;
+    let antigravity_app_dir = antigravity_sessions::resolve_app_dir(&ctx.antigravity_app_dir);
+    let antigravity_app =
+        settings::validate_antigravity_dir(antigravity_app_dir.to_string_lossy().into_owned())
+            .map_err(to_string)?;
     println!(
-        "codex       valid={} state_db={} sessions={} threads={}",
+        "codex           valid={} state_db={} sessions={} threads={}",
         codex.valid, codex.has_state_db, codex.has_sessions, codex.threads_count
     );
     println!(
-        "claude      valid={} projects={} sessions={}",
+        "claude          valid={} projects={} sessions={}",
         claude.valid, claude.has_sessions, claude.threads_count
     );
     println!(
-        "opencode    valid={} db={} sessions={}",
+        "opencode        valid={} db={} sessions={}",
         opencode.valid, opencode.has_state_db, opencode.threads_count
     );
     println!(
-        "cursor      valid={} db={} sessions={}",
+        "cursor          valid={} db={} sessions={}",
         cursor.valid, cursor.has_state_db, cursor.threads_count
     );
     println!(
-        "antigravity valid={} db={} sessions={}",
-        antigravity.valid, antigravity.has_state_db, antigravity.threads_count
+        "antigravity-cli valid={} db={} sessions={}",
+        antigravity_cli.valid, antigravity_cli.has_state_db, antigravity_cli.threads_count
+    );
+    println!(
+        "antigravity-app valid={} db={} sessions={}",
+        antigravity_app.valid, antigravity_app.has_state_db, antigravity_app.threads_count
     );
     pause()?;
     Ok(())
@@ -2361,7 +2507,7 @@ fn load_sessions(
 }
 
 fn prompt_session_scope(provider: &str) -> MenuResult<SessionScope> {
-    let label = if provider == "opencode" {
+    let label = if matches!(provider, "opencode" | "antigravity") {
         "是否只查看子会话？"
     } else {
         "是否只查看子代理会话？"

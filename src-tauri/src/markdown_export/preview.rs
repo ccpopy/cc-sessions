@@ -68,6 +68,8 @@ pub fn preview_session_markdown(
         (events, more, next)
     } else if matches!(provider, "codex" | "claude") {
         jsonl_page(provider, &rollout_path, offset, &options)?
+    } else if provider == "antigravity" {
+        antigravity_page(&rollout_path, offset, &options)?
     } else {
         let mut events =
             preview_session_range(Some(provider.into()), rollout_path, offset, PAGE_EVENTS + 1)?;
@@ -188,6 +190,95 @@ fn jsonl_page(
             }
             page_bytes += count;
             events.push(event);
+        }
+    }
+}
+
+/// 流式分页读取 Antigravity transcript，仅统计与分页当前选项下可见的对话/推理/工具事件，
+/// 跳过 95% 的非对话步骤且不在隐藏 `GENERIC` 行上浪费 JSON 解析与页字节预算。
+fn antigravity_page(
+    locator_str: &str,
+    offset: usize,
+    options: &MarkdownExportOptions,
+) -> AppResult<(Vec<PreviewEvent>, bool, usize)> {
+    let decoded = crate::antigravity_sessions::decode_locator(locator_str)?;
+    let mut reader = BufReader::new(fs::File::open(&decoded.transcript)?);
+    let mut events = Vec::new();
+    let mut line = Vec::new();
+    let mut line_index = 0usize;
+    let mut event_idx = 0usize;
+    let mut event_offset = 0usize;
+    let mut page_bytes = 0usize;
+    let mut pending_tools = std::collections::VecDeque::new();
+    let mut step_events = Vec::with_capacity(8);
+
+    loop {
+        if events.len() >= PAGE_EVENTS || page_bytes >= PAGE_SOURCE_BYTES {
+            return Ok((events, !reader.fill_buf()?.is_empty(), event_offset));
+        }
+        line.clear();
+        const MAX_EVENT_BYTES: u64 = 64 * 1024 * 1024;
+        let count = reader
+            .by_ref()
+            .take(MAX_EVENT_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
+        if count == 0 {
+            return Ok((events, false, event_offset));
+        }
+        crate::operation_metrics::record(|c| {
+            c.read_bytes += count as u64;
+            c.parsed_lines += 1;
+        });
+        if count as u64 > MAX_EVENT_BYTES {
+            return Err(AppError::Other(
+                "单条记录超过 64 MiB，无法生成受限预览".into(),
+            ));
+        }
+        let current_line = line_index;
+        line_index += 1;
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !options.include_tools {
+            let header = crate::antigravity_sessions::scan_header_prefix(trimmed);
+            if crate::antigravity_sessions::is_fast_skippable_generic_line(header) {
+                let _ = pending_tools.pop_front();
+                event_idx += 1;
+                event_offset += 1;
+                continue;
+            }
+        }
+        let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        step_events.clear();
+        crate::antigravity_sessions::expand_step_value(
+            &raw,
+            current_line,
+            &decoded.store,
+            &mut event_idx,
+            &mut pending_tools,
+            &mut step_events,
+        );
+        let step_count = step_events.len().max(1);
+        let approx_event_bytes = (count / step_count).max(1);
+        let mut iter = step_events.drain(..).peekable();
+        while let Some(event) = iter.next() {
+            event_offset += 1;
+            if event_offset <= offset || !visible_segment(&segment(&event), options) {
+                continue;
+            }
+            page_bytes += approx_event_bytes;
+            events.push(event);
+            if events.len() >= PAGE_EVENTS || page_bytes >= PAGE_SOURCE_BYTES {
+                let has_more_in_step = iter.any(|rest| visible_segment(&segment(&rest), options));
+                let has_more = has_more_in_step || !reader.fill_buf()?.is_empty();
+                return Ok((events, has_more, event_offset));
+            }
         }
     }
 }
@@ -343,6 +434,95 @@ mod tests {
             assert_eq!(next.messages[0].index, page.next_offset);
             fs::remove_file(path)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_preview_skips_hidden_process_steps_and_paginates_messages() -> AppResult<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-ag-md-preview-{}-{}",
+            std::process::id(),
+            crate::repair::new_session_id()
+        ));
+        let logs = root
+            .join("brain")
+            .join("ag-prev-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs)?;
+        let transcript = logs.join("transcript_full.jsonl");
+        let mut file = fs::File::create(&transcript)?;
+        let mut step = 0usize;
+        // 150 tool_call + GENERIC pairs (300 hidden process events) before conversation replies
+        for i in 0..90 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "step_index": step,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "content": format!("question-{i}")
+                })
+            )?;
+            step += 1;
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "step_index": step,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-01T00:00:01Z",
+                    "thinking": "internal thoughts",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.rs"}}]
+                })
+            )?;
+            step += 1;
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "step_index": step,
+                    "type": "GENERIC",
+                    "created_at": "2026-12-01T00:00:02Z",
+                    "content": "tool output"
+                })
+            )?;
+            step += 1;
+        }
+        drop(file);
+        let locator = crate::antigravity_sessions::encode_locator(
+            &crate::antigravity_sessions::SessionLocator {
+                store: "app".into(),
+                root: root.to_string_lossy().into_owned(),
+                transcript: transcript.to_string_lossy().into_owned(),
+                session: "ag-prev-1".into(),
+            },
+        )?;
+
+        let page1 = preview_session_markdown(
+            Some("antigravity".into()),
+            locator.clone(),
+            super::super::tests::header(),
+            super::super::tests::default_options(),
+            0,
+        )?;
+        assert_eq!(page1.messages.len(), 80);
+        assert!(page1.has_more);
+        assert!(page1.markdown.contains("question-0"));
+
+        let page2 = preview_session_markdown(
+            Some("antigravity".into()),
+            locator,
+            super::super::tests::header(),
+            super::super::tests::default_options(),
+            page1.next_offset,
+        )?;
+        assert_eq!(page2.messages.len(), 10);
+        assert!(!page2.has_more);
+        assert!(page2.markdown.contains("question-80"));
+
+        fs::remove_dir_all(root).ok();
         Ok(())
     }
 }

@@ -393,10 +393,7 @@ fn scan_session_mode(
             return scan_event_sequence(job, session, query, completed_bytes, events, false);
         }
         "antigravity" => {
-            let events = crate::antigravity_sessions::load_preview_events_from_locator(
-                &session.rollout_path,
-            )?;
-            return scan_event_sequence(job, session, query, completed_bytes, events, false);
+            return scan_antigravity_session(job, session, query, completed_bytes);
         }
         _ => {}
     }
@@ -491,6 +488,272 @@ fn scan_session_mode(
         cancelled: false,
         missing: false,
     })
+}
+
+/// 流式逐行扫描 Antigravity `transcript_full.jsonl`，通过字节预筛与跳过非对话行
+/// 避免把几十 MB 会话整文件展开进内存，并及时响应取消标记与进度上报。
+fn scan_antigravity_session(
+    job: &SearchJob,
+    session: &SessionSummary,
+    query: &str,
+    completed_bytes: u64,
+) -> AppResult<FileScanOutcome> {
+    let decoded = match crate::antigravity_sessions::decode_locator(&session.rollout_path) {
+        Ok(locator) => locator,
+        Err(AppError::Path(_)) | Err(AppError::NotFound(_)) => {
+            return Ok(FileScanOutcome {
+                matches: Vec::new(),
+                bytes_read: 0,
+                cancelled: false,
+                missing: true,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let file = match std::fs::File::open(&decoded.transcript) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileScanOutcome {
+                matches: Vec::new(),
+                bytes_read: 0,
+                cancelled: false,
+                missing: true,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::with_capacity(8192);
+    let mut line_index = 0usize;
+    let mut event_idx = 0usize;
+    let mut pending_tools = std::collections::VecDeque::new();
+    let mut step_events = Vec::with_capacity(8);
+    let mut bytes_read = 0u64;
+    let mut reported_bytes = 0u64;
+    let mut matches = Vec::new();
+    let escaped_query = json_string_content(query);
+
+    loop {
+        if job.cancel.load(Ordering::Acquire) {
+            return Ok(FileScanOutcome {
+                matches,
+                bytes_read,
+                cancelled: true,
+                missing: false,
+            });
+        }
+        if matches.len() >= MAX_MATCHES_PER_SESSION {
+            break;
+        }
+        line.clear();
+        let count = reader.read_line(&mut line)?;
+        if count == 0 {
+            break;
+        }
+        bytes_read = bytes_read.saturating_add(count as u64);
+        if bytes_read.saturating_sub(reported_bytes) >= PROGRESS_STEP_BYTES {
+            reported_bytes = bytes_read;
+            let mut status = job.status.lock().unwrap_or_else(|error| error.into_inner());
+            status.scanned_bytes = completed_bytes
+                .saturating_add(bytes_read)
+                .min(status.total_bytes);
+        }
+
+        let current_line = line_index;
+        line_index += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let header = crate::antigravity_sessions::scan_header_prefix(trimmed);
+        // GENERIC / SYSTEM_MESSAGE / CHECKPOINT 均不是对话消息且每行固定产 1 条事件，直接跳过 JSON 解析。
+        if crate::antigravity_sessions::is_fast_skippable_generic_line(header) {
+            let _ = pending_tools.pop_front();
+            event_idx += 1;
+            if line.capacity() > 512 * 1024 {
+                line = String::with_capacity(64 * 1024);
+            }
+            continue;
+        }
+        if header.contains("\"type\":\"SYSTEM_MESSAGE\"")
+            || header.contains("\"type\": \"SYSTEM_MESSAGE\"")
+            || header.contains("\"type\":\"CHECKPOINT\"")
+            || header.contains("\"type\": \"CHECKPOINT\"")
+        {
+            event_idx += 1;
+            if line.capacity() > 512 * 1024 {
+                line = String::with_capacity(64 * 1024);
+            }
+            continue;
+        }
+
+        let might_match = line_might_contain_query(&line, query, &escaped_query);
+        if !might_match
+            && (header.contains("\"type\":\"ERROR_MESSAGE\"")
+                || header.contains("\"type\": \"ERROR_MESSAGE\""))
+        {
+            event_idx += 1;
+            continue;
+        }
+        if !might_match
+            && (header.contains("\"type\":\"USER_INPUT\"")
+                || header.contains("\"type\": \"USER_INPUT\""))
+            && !trimmed.contains("\"content\":\"\"")
+            && !trimmed.contains("\"content\": \"\"")
+        {
+            pending_tools.clear();
+            event_idx += 1;
+            continue;
+        }
+
+        let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if !might_match {
+            // 非命中 PLANNER_RESPONSE 只推进 event_idx 与 pending_tools，避免构造 PreviewEvent。
+            advance_non_matching_antigravity_step(
+                &raw,
+                current_line,
+                &mut event_idx,
+                &mut pending_tools,
+            );
+            if line.capacity() > 512 * 1024 {
+                line = String::with_capacity(64 * 1024);
+            }
+            continue;
+        }
+
+        step_events.clear();
+        crate::antigravity_sessions::expand_step_value(
+            &raw,
+            current_line,
+            &decoded.store,
+            &mut event_idx,
+            &mut pending_tools,
+            &mut step_events,
+        );
+        for event in step_events.drain(..) {
+            if matches.len() >= MAX_MATCHES_PER_SESSION {
+                break;
+            }
+            let mixed_assistant_text = rollout::preview_event_has_assistant_text_tool_use(&event);
+            if !rollout::preview_event_is_conversation(&event) && !mixed_assistant_text {
+                continue;
+            }
+            let text = rollout::preview_event_text(&event);
+            if find_query(&text, query).is_none() {
+                continue;
+            }
+            let event_offset = event.index;
+            matches.push(ContentSearchMatch {
+                event_key: search_event_key(&event, false),
+                raw_event: false,
+                event_index: event.index,
+                event_offset,
+                timestamp: event.timestamp,
+                role: if mixed_assistant_text {
+                    "assistant".to_string()
+                } else {
+                    event.role
+                },
+                snippet: make_snippet(&text, query),
+            });
+        }
+        if line.capacity() > 512 * 1024 {
+            line = String::with_capacity(64 * 1024);
+        }
+    }
+
+    Ok(FileScanOutcome {
+        matches,
+        bytes_read: session.rollout_bytes.max(bytes_read),
+        cancelled: false,
+        missing: false,
+    })
+}
+
+fn advance_non_matching_antigravity_step(
+    obj: &Value,
+    line_idx: usize,
+    event_idx: &mut usize,
+    pending_tools: &mut std::collections::VecDeque<(String, String)>,
+) {
+    let step_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let step_index = obj
+        .get("step_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(line_idx as u64);
+    match step_type {
+        "USER_INPUT" => {
+            pending_tools.clear();
+            let raw_content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+            let text = crate::antigravity_sessions::unwrap_user_request(raw_content);
+            let has_media = obj
+                .get("media")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("uri")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.trim().is_empty())
+                    })
+                });
+            if !text.is_empty() || has_media {
+                *event_idx += 1;
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            let mut emitted_any = false;
+            if obj
+                .get("thinking")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                *event_idx += 1;
+                emitted_any = true;
+            }
+            if obj
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                *event_idx += 1;
+                emitted_any = true;
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+                for (call_idx, call) in calls.iter().enumerate() {
+                    let name = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    pending_tools.push_back((format!("ag_{step_index}_{call_idx}"), name));
+                    *event_idx += 1;
+                    emitted_any = true;
+                }
+            }
+            let has_error = obj
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || (obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+                    && !emitted_any);
+            if has_error {
+                *event_idx += 1;
+            }
+        }
+        "GENERIC" => {
+            let _ = pending_tools.pop_front();
+            *event_idx += 1;
+        }
+        _ => {
+            *event_idx += 1;
+        }
+    }
 }
 
 /// 在已经展开好的事件序列上做匹配，供没有行式存储的 provider 复用。
@@ -1054,5 +1317,94 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner())
             .state = "completed".to_string();
         assert!(manager.active().is_none());
+    }
+
+    #[test]
+    fn streams_antigravity_search_skipping_generic_tool_outputs_and_honoring_cancel() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cc-sessions-ag-search-{unique}"));
+        let logs = root
+            .join("brain")
+            .join("ag-search-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).expect("logs dir");
+        let transcript = logs.join("transcript_full.jsonl");
+        let huge_generic_with_needle =
+            format!("tool output containing needle {}", "z".repeat(128 * 1024));
+        let lines = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T00:00:00Z",
+                "content": "<USER_REQUEST>\nplease find needle in logs\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:01Z",
+                "thinking": "searching needle privately",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.rs"}}]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-01T00:00:02Z",
+                "content": huge_generic_with_needle
+            }),
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:03Z",
+                "content": "Found the needle in answer."
+            }),
+        ];
+        fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .expect("write transcript");
+
+        let locator = crate::antigravity_sessions::encode_locator(
+            &crate::antigravity_sessions::SessionLocator {
+                store: "app".into(),
+                root: root.to_string_lossy().into_owned(),
+                transcript: transcript.to_string_lossy().into_owned(),
+                session: "ag-search-1".into(),
+            },
+        )
+        .expect("encode locator");
+
+        let mut summary = session("antigravity", &transcript);
+        summary.id = "ag-search-1".into();
+        summary.rollout_path = locator;
+
+        let outcome = scan_session(&test_job(), &summary, "needle", 0).expect("scan antigravity");
+        assert!(!outcome.missing);
+        assert!(!outcome.cancelled);
+        // Should match ONLY user (event 0) and assistant reply (event 4), NOT thinking (1) or GENERIC (3)
+        assert_eq!(outcome.matches.len(), 2);
+        assert_eq!(outcome.matches[0].role, "user");
+        assert_eq!(outcome.matches[0].event_offset, 0);
+        assert_eq!(outcome.matches[1].role, "assistant");
+        assert_eq!(outcome.matches[1].event_offset, 4);
+
+        // Verify cancellation immediately aborts scanning
+        let cancelled_job = test_job();
+        cancelled_job.cancel.store(true, Ordering::Release);
+        let cancelled =
+            scan_session(&cancelled_job, &summary, "needle", 0).expect("cancelled scan");
+        assert!(cancelled.cancelled);
+        assert!(cancelled.matches.is_empty());
+
+        fs::remove_dir_all(root).ok();
     }
 }

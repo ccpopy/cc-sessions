@@ -30,6 +30,8 @@ pub struct Settings {
     #[serde(default = "default_antigravity_dir")]
     pub antigravity_dir: String,
     #[serde(default)]
+    pub antigravity_app_dir: String,
+    #[serde(default)]
     pub codex_sqlite_dir: String,
     pub backup_dir: String,
     #[serde(default = "default_open_cmd")]
@@ -91,6 +93,7 @@ impl Default for Settings {
             opencode_dir: opencode.to_string_lossy().into_owned(),
             cursor_dir: cursor.to_string_lossy().into_owned(),
             antigravity_dir: antigravity.to_string_lossy().into_owned(),
+            antigravity_app_dir: String::new(),
             codex_sqlite_dir: String::new(),
             backup_dir: backup.to_string_lossy().into_owned(),
             open_command: "auto".into(),

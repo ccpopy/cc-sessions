@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 
 use cc_session_manager_lib::error::AppError;
 use cc_session_manager_lib::models::{
-    BackupSummary, BundleExportTarget, BundleListItem, ConvertReport, ImportMode, ProjectGroup,
-    ProviderDirs, SessionSummary, Settings, SwitchStrategy,
+    BackupSummary, BundleExportTarget, BundleListItem, ConvertReport, ImportMode,
+    MarkdownExportHeader, MarkdownExportOptions, ProjectGroup, ProviderDirs, SessionSummary,
+    Settings, SwitchStrategy,
 };
 use cc_session_manager_lib::{
-    backup, bundle, convert, family, fs_ops, paths, repair, rollout, sessions, settings, stats,
-    webui,
+    antigravity_sessions, backup, bundle, convert, family, fs_ops, markdown_export, paths, repair,
+    rollout, sessions, settings, stats, webui,
 };
 use serde::Serialize;
 
@@ -68,6 +69,8 @@ struct CliContext {
     cursor_dir_explicit: bool,
     antigravity_dir: String,
     antigravity_dir_explicit: bool,
+    antigravity_app_dir: String,
+    antigravity_app_dir_explicit: bool,
     codex_sqlite_dir: String,
     codex_sqlite_dir_explicit: bool,
     family_lock: family::FamilyLock,
@@ -75,6 +78,8 @@ struct CliContext {
 
 impl CliContext {
     fn dirs(&self) -> ProviderDirs {
+        let app_dir = (!self.antigravity_app_dir.trim().is_empty())
+            .then(|| self.antigravity_app_dir.trim().to_string());
         ProviderDirs {
             codex_dir: self.codex_dir.clone(),
             claude_dir: Some(self.claude_dir.clone()),
@@ -82,7 +87,7 @@ impl CliContext {
             cursor_dir: Some(self.cursor_dir.clone()),
             cursor_agent_dir: None,
             antigravity_dir: Some(self.antigravity_dir.clone()),
-            antigravity_app_dir: None,
+            antigravity_app_dir: app_dir,
         }
     }
 }
@@ -149,6 +154,9 @@ fn run_cli() -> CliResult<()> {
             .to_string_lossy()
             .into_owned()
     });
+    let antigravity_app_dir_arg = take_value(&mut args, "--antigravity-app-dir")?;
+    let antigravity_app_dir_explicit = antigravity_app_dir_arg.is_some();
+    let antigravity_app_dir = antigravity_app_dir_arg.unwrap_or_default();
     let codex_sqlite_dir_arg = take_value(&mut args, "--codex-sqlite-dir")?;
     let codex_sqlite_dir_explicit = codex_sqlite_dir_arg.is_some();
     let codex_sqlite_dir = codex_sqlite_dir_arg.unwrap_or_default();
@@ -162,6 +170,10 @@ fn run_cli() -> CliResult<()> {
     paths::set_codex_sqlite_override(
         Path::new(&codex_dir),
         (!trimmed_sqlite.is_empty()).then(|| Path::new(trimmed_sqlite)),
+    );
+    let trimmed_ag_app = antigravity_app_dir.trim();
+    antigravity_sessions::set_app_dir_override(
+        (!trimmed_ag_app.is_empty()).then(|| Path::new(trimmed_ag_app)),
     );
 
     let ctx = CliContext {
@@ -177,6 +189,8 @@ fn run_cli() -> CliResult<()> {
         cursor_dir_explicit,
         antigravity_dir,
         antigravity_dir_explicit,
+        antigravity_app_dir,
+        antigravity_app_dir_explicit,
         codex_sqlite_dir,
         codex_sqlite_dir_explicit,
         family_lock: family::FamilyLock::default(),
@@ -190,6 +204,7 @@ fn run_cli() -> CliResult<()> {
             ctx.opencode_dir.clone(),
             ctx.cursor_dir.clone(),
             ctx.antigravity_dir.clone(),
+            ctx.antigravity_app_dir.clone(),
         )
         .map_err(CliError::message);
     };
@@ -204,6 +219,7 @@ fn run_cli() -> CliResult<()> {
                 ctx.opencode_dir.clone(),
                 ctx.cursor_dir.clone(),
                 ctx.antigravity_dir.clone(),
+                ctx.antigravity_app_dir.clone(),
             )
             .map_err(CliError::message)
         }
@@ -214,6 +230,7 @@ fn run_cli() -> CliResult<()> {
         "search" => cmd_search(&ctx, args),
         "projects" => cmd_projects(&ctx, args),
         "preview" => cmd_preview(&ctx, args),
+        "export-markdown" => cmd_export_markdown(&ctx, args),
         "webui" => cmd_webui(&ctx, args),
         "meta" => cmd_meta(&ctx, args),
         "resume-command" => cmd_resume_command(&ctx, args),
@@ -245,18 +262,20 @@ fn print_help() {
   --claude-dir <路径>        默认读取 ~/.claude
   --opencode-dir <路径>      默认读取 ~/.local/share/opencode
   --cursor-dir <路径>        Cursor 用户数据目录，默认 <配置目录>/Cursor/User
-  --antigravity-dir <路径>   Antigravity CLI 数据目录，默认 ~/.gemini/antigravity-cli
+  --antigravity-dir <路径>       Antigravity CLI 数据目录，默认 ~/.gemini/antigravity-cli
+  --antigravity-app-dir <路径>   Antigravity 桌面端数据目录，留空默认自动检测 ~/.gemini/antigravity
   -h, --help                显示帮助
 
 常用命令:
   list [--archived] [--limit N] [--sort time|size] [--subagent]
   search <关键词> [--sort time|size] [--subagent]
   projects [--archived] [--subagent]
-  preview <rollout路径> [--offset N] [--limit N|0] [--all] [--mode conversation|reasoning|all] [--summary|--raw]
+  preview [<rollout路径或定位符>] [--id <session-id>] [--offset N] [--limit N|0] [--all] [--mode conversation|reasoning|all] [--summary|--raw]
+  export-markdown [<rollout路径或定位符>] [--id <session-id>] [--out <file.md>] [--include-tools] [--include-reasoning] [--no-front-matter] [--ai-handoff]
   webui [--host 127.0.0.1] [--port 17888]
-  meta <rollout路径>
+  meta [<rollout路径或定位符>] [--id <session-id>]
   resume-command <session-id>
-  convert <会话路径或定位符> [--mode simple|native] [--to claude|codex]  # --provider 表示来源
+  convert [<会话路径或定位符>] [--id <session-id>] [--mode simple|native] [--to claude|codex]  # --provider 表示来源
   stats <kpi|projects|models|timeseries|heatmap>
   backup <create|list|open|verify|delete|restore|restore-all>
   bundle <export|export-all|list|verify|import|pack|unpack>
@@ -297,7 +316,12 @@ fn cmd_list(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
     let sort = parse_session_sort(take_value(&mut args, "--sort")?)?;
     ensure_no_args(&args)?;
 
-    let mut list = load_sessions(ctx, session_provider(ctx)?)?;
+    let provider = session_provider(ctx)?;
+    let mut list = if sort == SessionSort::Size {
+        load_sessions_with_full_tokens(ctx, provider)?
+    } else {
+        load_sessions(ctx, provider)?
+    };
     if !include_archived {
         list.retain(|session| !session.archived);
     }
@@ -356,17 +380,108 @@ fn cmd_preview(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
     let all = take_flag(&mut args, "--all") || limit_arg == Some(0);
     let mode = parse_preview_mode(take_value(&mut args, "--mode")?)?;
     let format = parse_preview_format(&mut args)?;
-    let path = take_value(&mut args, "--path")?.or_else(|| pop_command(&mut args));
+    let id_arg = take_value(&mut args, "--id")?;
+    let path_arg = take_value(&mut args, "--path")?.or_else(|| pop_command(&mut args));
     ensure_no_args(&args)?;
-    let path = required(path, "preview 需要 rollout 路径")?;
+    let provider = concrete_provider(ctx)?;
+    let path = resolve_session_rollout_arg(
+        ctx,
+        &provider,
+        id_arg,
+        path_arg,
+        "preview 需要 rollout 路径或 --id",
+    )?;
     let limit = if all {
         None
     } else {
         Some(limit_arg.unwrap_or(40))
     };
-    let events = collect_preview_events(concrete_provider(ctx)?, path, offset, limit, mode)?;
+    let events = collect_preview_events(provider, path, offset, limit, mode)?;
     output(ctx, &events, |events| {
         print_preview_events(events, format);
+    })
+}
+
+fn cmd_export_markdown(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
+    let id_arg = take_value(&mut args, "--id")?;
+    let out_path = take_value(&mut args, "--out")?;
+    let include_tools = take_flag(&mut args, "--include-tools");
+    let include_reasoning = take_flag(&mut args, "--include-reasoning");
+    let include_front_matter = !take_flag(&mut args, "--no-front-matter");
+    let ai_handoff_preamble = take_flag(&mut args, "--ai-handoff");
+    let path_arg = take_value(&mut args, "--path")?
+        .or_else(|| take_value(&mut args, "--rollout-path").ok().flatten())
+        .or_else(|| pop_command(&mut args));
+    ensure_no_args(&args)?;
+
+    let provider = concrete_provider(ctx)?;
+    let (rollout_path, summary) = resolve_session_with_summary(
+        ctx,
+        &provider,
+        id_arg,
+        path_arg,
+        "export-markdown 需要会话路径或 --id",
+    )?;
+
+    let header = if let Some(session) = summary {
+        MarkdownExportHeader {
+            title: session.title,
+            session_id: session.id,
+            provider: session.provider,
+            model: session.model,
+            reasoning_effort: session.reasoning_effort,
+            cwd: session.cwd,
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            tokens_used: session.tokens_used,
+            resume_command: session.resume_command,
+        }
+    } else {
+        let meta = rollout::preview_session_meta(Some(provider.clone()), rollout_path.clone()).ok();
+        let session_id = meta
+            .as_ref()
+            .and_then(|m| m.id.clone())
+            .unwrap_or_else(|| rollout_path.clone());
+        MarkdownExportHeader {
+            title: session_id.clone(),
+            session_id,
+            provider: provider.clone(),
+            model: meta.as_ref().and_then(|m| m.model_provider.clone()),
+            reasoning_effort: None,
+            cwd: meta.and_then(|m| m.cwd).unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+            tokens_used: 0,
+            resume_command: String::new(),
+        }
+    };
+    let options = MarkdownExportOptions {
+        include_front_matter,
+        include_reasoning,
+        include_tools,
+        ai_handoff_preamble,
+        selected_indices: None,
+        time_from: None,
+        time_to: None,
+    };
+    let report = markdown_export::export_session_markdown(
+        Some(provider),
+        rollout_path,
+        out_path,
+        header,
+        options,
+    )?;
+    output(ctx, &report, |report| {
+        if let Some(written) = &report.out_path {
+            println!("out_path\t{written}");
+            println!(
+                "messages\t{}/{}",
+                report.message_count, report.total_message_count
+            );
+            println!("bytes\t{}", report.bytes);
+        } else {
+            print!("{}", report.markdown);
+        }
     })
 }
 
@@ -406,6 +521,8 @@ fn cmd_webui(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
         cursor_dir_explicit: ctx.cursor_dir_explicit,
         antigravity_dir: ctx.antigravity_dir.clone(),
         antigravity_dir_explicit: ctx.antigravity_dir_explicit,
+        antigravity_app_dir: ctx.antigravity_app_dir.clone(),
+        antigravity_app_dir_explicit: ctx.antigravity_app_dir_explicit,
         codex_sqlite_dir: ctx.codex_sqlite_dir.clone(),
         codex_sqlite_dir_explicit: ctx.codex_sqlite_dir_explicit,
     })?;
@@ -555,10 +672,18 @@ fn preview_event_visible(
 }
 
 fn cmd_meta(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
-    let path = take_value(&mut args, "--path")?.or_else(|| pop_command(&mut args));
+    let id_arg = take_value(&mut args, "--id")?;
+    let path_arg = take_value(&mut args, "--path")?.or_else(|| pop_command(&mut args));
     ensure_no_args(&args)?;
-    let path = required(path, "meta 需要 rollout 路径")?;
-    let meta = rollout::preview_session_meta(Some(concrete_provider(ctx)?), path)?;
+    let provider = concrete_provider(ctx)?;
+    let path = resolve_session_rollout_arg(
+        ctx,
+        &provider,
+        id_arg,
+        path_arg,
+        "meta 需要 rollout 路径或 --id",
+    )?;
+    let meta = rollout::preview_session_meta(Some(provider), path)?;
     output(ctx, &meta, |meta| {
         println!("id\t{}", meta.id.as_deref().unwrap_or(""));
         println!("cwd\t{}", meta.cwd.as_deref().unwrap_or(""));
@@ -576,22 +701,54 @@ fn cmd_resume_command(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> 
     ensure_no_args(&args)?;
     let id = required(id, "resume-command 需要 session id")?;
     let provider = concrete_provider(ctx)?;
-    let command = load_sessions(ctx, provider.clone())?
+    let found = load_sessions(ctx, provider.clone())?
         .into_iter()
-        .find(|session| session.id == id)
-        .map(|session| session.resume_command)
-        .map(Ok)
-        .unwrap_or_else(|| fs_ops::resume_command_text(Some(provider), id, None))?;
+        .find(|session| session.id == id);
+    let command = match found {
+        Some(session) => {
+            if session.resume_command.trim().is_empty() && provider == "antigravity" {
+                let reason = if sessions::session_is_subagent(&session) {
+                    "Antigravity 子会话不支持独立命令行续聊"
+                } else {
+                    "Antigravity 桌面端会话不支持命令行续聊，请仅对 CLI 主会话使用 resume-command"
+                };
+                return Err(CliError::message(reason));
+            }
+            session.resume_command
+        }
+        None if provider == "antigravity" => {
+            return Err(CliError::message(format!(
+                "未找到 Antigravity 会话 {id}（或该会话无法命令行续聊）"
+            )));
+        }
+        None => fs_ops::resume_command_text(Some(provider), id, None)?,
+    };
     output(ctx, &command, |command| println!("{command}"))
 }
 
 fn cmd_convert(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
     let conversion_mode = parse_conversion_mode(take_value(&mut args, "--mode")?)?;
     let target_provider = take_value(&mut args, "--to")?;
-    let rollout_path = conversion_path_arg(&mut args)?;
-    ensure_no_args(&args)?;
+    let id_arg = take_value(&mut args, "--id")?;
+    let rollout_path = if id_arg.is_some() {
+        let extra_path = take_value(&mut args, "--rollout-path")?
+            .or_else(|| take_value(&mut args, "--path").ok().flatten());
+        ensure_no_args(&args)?;
+        let source_provider = concrete_provider(ctx)?;
+        resolve_session_rollout_arg(
+            ctx,
+            &source_provider,
+            id_arg,
+            extra_path,
+            "convert 需要会话路径或 --id",
+        )?
+    } else {
+        let path = conversion_path_arg(&mut args)?;
+        ensure_no_args(&args)?;
+        path
+    };
     let source_provider = concrete_provider(ctx)?;
-    if source_provider == "opencode" || source_provider == "antigravity" {
+    if source_provider == "opencode" {
         return Err(CliError::message(format!(
             "{} 会话暂不支持转换",
             source_provider
@@ -603,10 +760,15 @@ fn cmd_convert(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
                 "--to 只支持 claude 或 codex，收到: {target}"
             )));
         }
-    } else if source_provider == "cursor" {
-        return Err(CliError::message(
-            "Cursor 会话可以转到 Claude 或 Codex，请用 --to 指定目标",
-        ));
+    } else if matches!(source_provider.as_str(), "cursor" | "antigravity") {
+        let label = if source_provider == "cursor" {
+            "Cursor"
+        } else {
+            "Antigravity"
+        };
+        return Err(CliError::message(format!(
+            "{label} 会话可以转到 Claude 或 Codex，请用 --to 指定目标"
+        )));
     }
     let report = convert::convert_session_with_target(
         ctx.dirs(),
@@ -1550,6 +1712,7 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
                 println!("opencode_dir\t{}", settings.opencode_dir);
                 println!("cursor_dir\t{}", settings.cursor_dir);
                 println!("antigravity_dir\t{}", settings.antigravity_dir);
+                println!("antigravity_app_dir\t{}", settings.antigravity_app_dir);
                 println!("backup_dir\t{}", settings.backup_dir);
                 println!("refresh_interval_ms\t{}", settings.refresh_interval_ms);
             })
@@ -1565,6 +1728,7 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
                 println!("opencode_dir\t{}", settings.opencode_dir);
                 println!("cursor_dir\t{}", settings.cursor_dir);
                 println!("antigravity_dir\t{}", settings.antigravity_dir);
+                println!("antigravity_app_dir\t{}", settings.antigravity_app_dir);
                 println!("backup_dir\t{}", settings.backup_dir);
                 println!("refresh_interval_ms\t{}", settings.refresh_interval_ms);
             })
@@ -1578,12 +1742,18 @@ fn cmd_settings(ctx: &CliContext, mut args: Vec<String>) -> CliResult<()> {
             let opencode = settings::validate_opencode_dir(ctx.opencode_dir.clone())?;
             let cursor = settings::validate_cursor_dir(ctx.cursor_dir.clone())?;
             let antigravity = settings::validate_antigravity_dir(ctx.antigravity_dir.clone())?;
+            let antigravity_app_path =
+                antigravity_sessions::resolve_app_dir(&ctx.antigravity_app_dir);
+            let antigravity_app = settings::validate_antigravity_dir(
+                antigravity_app_path.to_string_lossy().into_owned(),
+            )?;
             let report = HashMap::from([
                 ("codex", serde_json::to_value(codex)?),
                 ("claude", serde_json::to_value(claude)?),
                 ("opencode", serde_json::to_value(opencode)?),
                 ("cursor", serde_json::to_value(cursor)?),
                 ("antigravity", serde_json::to_value(antigravity)?),
+                ("antigravity_app", serde_json::to_value(antigravity_app)?),
             ]);
             output(ctx, &report, |report| {
                 for (name, value) in report {
@@ -1608,10 +1778,9 @@ fn installed_providers(ctx: &CliContext) -> Vec<&'static str> {
         providers.push("cursor");
     }
     let antigravity_dir = PathBuf::from(&ctx.antigravity_dir);
-    if cc_session_manager_lib::antigravity_sessions::has_store_data(&antigravity_dir)
-        || cc_session_manager_lib::antigravity_sessions::has_store_data(
-            &paths::default_antigravity_app_dir(),
-        )
+    let antigravity_app_dir = antigravity_sessions::resolve_app_dir(&ctx.antigravity_app_dir);
+    if antigravity_sessions::has_store_data(&antigravity_dir)
+        || antigravity_sessions::has_store_data(&antigravity_app_dir)
     {
         providers.push("antigravity");
     }
@@ -1636,6 +1805,82 @@ fn load_sessions(ctx: &CliContext, provider: String) -> CliResult<Vec<SessionSum
         }
         other => Err(CliError::message(format!("不支持的 provider: {other}"))),
     }
+}
+
+fn load_sessions_with_full_tokens(
+    ctx: &CliContext,
+    provider: String,
+) -> CliResult<Vec<SessionSummary>> {
+    let dirs = ctx.dirs();
+    match provider.as_str() {
+        "antigravity" => Ok(antigravity_sessions::list_sessions_for_stats(
+            &dirs.antigravity_path(),
+            &dirs.antigravity_app_path(),
+        )?),
+        "all" => {
+            let mut list = Vec::new();
+            for current in installed_providers(ctx) {
+                if current == "antigravity" {
+                    list.extend(antigravity_sessions::list_sessions_for_stats(
+                        &dirs.antigravity_path(),
+                        &dirs.antigravity_app_path(),
+                    )?);
+                } else {
+                    list.extend(sessions::list_sessions_with_dirs(
+                        Some(current.to_string()),
+                        dirs.clone(),
+                    )?);
+                }
+            }
+            list.sort_by(SessionSummary::compare_activity_desc);
+            Ok(list)
+        }
+        _ => load_sessions(ctx, provider),
+    }
+}
+
+fn resolve_session_rollout_arg(
+    ctx: &CliContext,
+    provider: &str,
+    id_arg: Option<String>,
+    path_arg: Option<String>,
+    missing_message: &str,
+) -> CliResult<String> {
+    let (path, _) = resolve_session_with_summary(ctx, provider, id_arg, path_arg, missing_message)?;
+    Ok(path)
+}
+
+fn resolve_session_with_summary(
+    ctx: &CliContext,
+    provider: &str,
+    id_arg: Option<String>,
+    path_arg: Option<String>,
+    missing_message: &str,
+) -> CliResult<(String, Option<SessionSummary>)> {
+    if id_arg.is_some() && path_arg.is_some() {
+        return Err(CliError::message("--id 与路径参数只能使用其中一个"));
+    }
+    if let Some(id) = id_arg {
+        let sessions = load_sessions(ctx, provider.to_string())?;
+        if let Some(exact) = sessions.iter().find(|s| s.id == id) {
+            return Ok((exact.rollout_path.clone(), Some(exact.clone())));
+        }
+        let prefix_matches: Vec<&SessionSummary> =
+            sessions.iter().filter(|s| s.id.starts_with(&id)).collect();
+        return match prefix_matches.as_slice() {
+            [only] => Ok((only.rollout_path.clone(), Some((*only).clone()))),
+            [] => Err(CliError::message(format!("未找到会话 ID: {id}"))),
+            _ => Err(CliError::message(format!(
+                "会话 ID 前缀 {id} 匹配到 {} 条记录，请提供更长前缀",
+                prefix_matches.len()
+            ))),
+        };
+    }
+    let path = required(path_arg, missing_message)?;
+    let summary = load_sessions(ctx, provider.to_string())
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.rollout_path == path));
+    Ok((path, summary))
 }
 
 fn retain_session_scope(list: &mut Vec<SessionSummary>, scope: SessionScope) {
@@ -1802,16 +2047,37 @@ fn conversion_path_arg(args: &mut Vec<String>) -> CliResult<String> {
     )
 }
 
+fn format_session_source_tag(session: &SessionSummary) -> String {
+    if session.provider == "antigravity" {
+        match session.source.as_deref() {
+            Some("cli") => "[CLI]".to_string(),
+            Some("app") => "[App]".to_string(),
+            Some(src) if src.starts_with("parent:") => match session.agent_nickname.as_deref() {
+                Some(name) if !name.trim().is_empty() => format!("[Sub:{name}]"),
+                _ => "[Sub]".to_string(),
+            },
+            _ => "[App]".to_string(),
+        }
+    } else {
+        session.source.as_deref().unwrap_or("-").to_string()
+    }
+}
+
 fn print_sessions(sessions: &Vec<SessionSummary>) {
-    println!("activity_at\tprovider\tarchived\ttokens\tbytes\tid\tcwd\ttitle");
+    println!(
+        "activity_at\tprovider\tsource\tarchived\ttokens\tbytes\tsteps\tmodel\tid\tcwd\ttitle"
+    );
     for session in sessions {
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             session.last_activity_at_ms() / 1000,
             session.provider,
+            format_session_source_tag(session),
             session.archived,
             session.tokens_used,
             session.rollout_bytes,
+            session.logs_count,
+            session.model.as_deref().unwrap_or("-"),
             session.id,
             session.cwd,
             compact(&session.title, 80)
@@ -2036,6 +2302,8 @@ mod tests {
             cursor_dir_explicit: false,
             antigravity_dir: "antigravity".into(),
             antigravity_dir_explicit: false,
+            antigravity_app_dir: String::new(),
+            antigravity_app_dir_explicit: false,
             codex_sqlite_dir: String::new(),
             codex_sqlite_dir_explicit: false,
             family_lock: family::FamilyLock::default(),
@@ -2116,5 +2384,61 @@ mod tests {
             "session.jsonl".into(),
         ];
         assert!(conversion_path_arg(&mut args).is_err());
+    }
+
+    #[test]
+    fn antigravity_cli_source_tags_and_resume_guard_work() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-cli-ag-test-{}-{suffix}",
+            std::process::id(),
+        ));
+        let cli_dir = root.join("ag-cli");
+        let app_dir = root.join("ag-app");
+        let id = "10101010-1010-1010-1010-101010101010";
+        let logs = app_dir
+            .join("brain")
+            .join(id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T00:00:00Z\",\"content\":\"hi\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T00:00:01Z\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let mut ctx = test_context("antigravity");
+        ctx.antigravity_dir = cli_dir.to_string_lossy().into_owned();
+        ctx.antigravity_app_dir = app_dir.to_string_lossy().into_owned();
+
+        // App session must NOT produce a CLI resume command
+        let err = cmd_resume_command(&ctx, vec![id.into()]).unwrap_err();
+        assert!(err.to_string().contains("桌面端"));
+
+        // Non-existent Antigravity ID must NOT silently fall back to `agy --resume`
+        let missing_err = cmd_resume_command(&ctx, vec!["missing-id".into()]).unwrap_err();
+        assert!(missing_err.to_string().contains("未找到"));
+
+        // Export markdown directly from plain transcript_full.jsonl path
+        let out_md = root.join("exported.md");
+        cmd_export_markdown(
+            &ctx,
+            vec![
+                transcript.to_string_lossy().into_owned(),
+                "--out".into(),
+                out_md.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        let exported = std::fs::read_to_string(&out_md).unwrap();
+        assert!(exported.contains("hi"));
+        assert!(exported.contains("hello"));
+
+        std::fs::remove_dir_all(root).ok();
     }
 }

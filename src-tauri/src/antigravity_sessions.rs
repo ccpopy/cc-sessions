@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -35,6 +35,10 @@ pub(crate) const PROVIDER: &str = "antigravity";
 const LOCATOR_PREFIX: &str = "antigravity:";
 const TITLE_MAX_CHARS: usize = 120;
 const TRANSCRIPT_CACHE_CAPACITY: usize = 4096;
+const PREVIEW_INDEX_CACHE_CAPACITY: usize = 16;
+const PREVIEW_CHECKPOINT_STRIDE: usize = 200;
+const LINE_BUFFER_SHRINK_THRESHOLD: usize = 512 * 1024;
+const LINE_BUFFER_BASE_CAPACITY: usize = 64 * 1024;
 const TOKEN_SCAN_BUDGET: Duration = Duration::from_millis(300);
 const HEAD_SCAN_MAX_LINES: usize = 32;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,6 +64,8 @@ struct SummaryRecord {
     cwd: String,
     parent_conversation_id: String,
     agent_name: String,
+    source: String,
+    app_data_dir: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,12 +79,62 @@ struct TranscriptMeta {
     created_at_ms: i64,
     last_event_ms: i64,
     first_user_message: String,
+    first_system_message: String,
     model: Option<String>,
     tokens_used: i64,
     complete: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PreviewCheckpoint {
+    byte_offset: u64,
+    line_idx: usize,
+    event_idx: usize,
+    pending_tools: VecDeque<(String, String)>,
+}
+
 type TranscriptStamp = (u64, i64);
+
+fn app_dir_override() -> &'static Mutex<Option<PathBuf>> {
+    static OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+/// 同步设置页或 CLI 指定的 Antigravity 桌面端目录覆盖；传入空串或 `None` 恢复自动检测。
+pub fn set_app_dir_override(custom: Option<&Path>) {
+    let normalized = custom
+        .map(|path| path.to_string_lossy().trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let mut slot = app_dir_override()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = normalized;
+}
+
+pub fn current_app_dir_override() -> Option<String> {
+    app_dir_override()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// 解析 Antigravity 桌面端数据目录：显式值 > 运行时覆盖 > 默认 `~/.gemini/antigravity`。
+pub fn resolve_app_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    if let Some(configured) = app_dir_override()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        return configured;
+    }
+    paths::default_antigravity_app_dir()
+}
 
 fn transcript_cache() -> &'static Mutex<HashMap<PathBuf, (TranscriptStamp, TranscriptMeta)>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (TranscriptStamp, TranscriptMeta)>>> =
@@ -86,13 +142,87 @@ fn transcript_cache() -> &'static Mutex<HashMap<PathBuf, (TranscriptStamp, Trans
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn preview_index_cache(
+) -> &'static Mutex<HashMap<PathBuf, (TranscriptStamp, Vec<PreviewCheckpoint>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (TranscriptStamp, Vec<PreviewCheckpoint>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn has_store_data(root: &Path) -> bool {
-    root.join("conversation_summaries.db").is_file() || root.join("brain").is_dir()
+    root.is_dir()
+        && (root.join("conversation_summaries.db").is_file() || root.join("brain").is_dir())
+}
+
+/// 仅校验单个 Antigravity 数据目录本身（不合并 CLI/桌面端另一目录，也不扫描 transcript 正文）。
+///
+/// 返回 `(valid, has_state_db, sessions_count)`。
+pub fn validate_single_dir(root: &Path) -> AppResult<(bool, bool, u32)> {
+    if root.as_os_str().is_empty() || !root.is_dir() {
+        return Ok((false, false, 0));
+    }
+    let db_path = root.join("conversation_summaries.db");
+    let has_state_db = db_path.is_file();
+    let has_brain = root.join("brain").is_dir();
+    if !has_state_db && !has_brain {
+        return Ok((false, false, 0));
+    }
+    let brain_count = list_store_transcript_ids(root).len() as u32;
+    let db_readable = if has_state_db {
+        count_summaries_db_rows(&db_path).is_some()
+    } else {
+        false
+    };
+    let valid = db_readable || has_brain;
+    Ok((valid, db_readable, brain_count))
+}
+
+fn count_summaries_db_rows(db_path: &Path) -> Option<u32> {
+    let connection = open_readonly(db_path).ok()?;
+    if !table_exists(&connection, "conversation_summaries") {
+        return None;
+    }
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |row| {
+            row.get(0)
+        })
+        .ok()?;
+    Some(count.max(0) as u32)
+}
+
+fn list_store_transcript_ids(root: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let brain_dir = root.join("brain");
+    let Ok(entries) = fs::read_dir(&brain_dir) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if id == "tempmediaStorage" || !is_safe_id(&id) {
+            continue;
+        }
+        if resolve_transcript_path(root, &id).is_some() {
+            ids.insert(id);
+        }
+    }
+    ids
 }
 
 pub fn validate_data_dir(cli_dir: &Path, app_dir: &Path) -> AppResult<u32> {
-    let deadline = Some(Instant::now() + TOKEN_SCAN_BUDGET);
-    Ok(collect_sessions(cli_dir, app_dir, deadline)?.len() as u32)
+    let mut ids = HashSet::new();
+    if has_store_data(cli_dir) {
+        ids.extend(list_store_transcript_ids(cli_dir));
+    }
+    if !same_dir(cli_dir, app_dir) && has_store_data(app_dir) {
+        ids.extend(list_store_transcript_ids(app_dir));
+    }
+    Ok(ids.len() as u32)
 }
 
 pub fn list_sessions(cli_dir: &Path, app_dir: &Path) -> AppResult<Vec<SessionSummary>> {
@@ -231,7 +361,15 @@ fn scan_store(
         }
 
         let annotation = read_annotation(root, &record.conversation_id);
-        let tmeta = read_transcript_meta(&transcript, rollout_bytes, file_mtime_ms, deadline);
+        let meta_transcript = resolve_meta_transcript_path(&transcript);
+        let (meta_bytes, meta_mtime_ms) = if meta_transcript == transcript {
+            (rollout_bytes, file_mtime_ms)
+        } else if let Ok(meta) = fs::metadata(&meta_transcript) {
+            (meta.len(), modified_millis(&meta))
+        } else {
+            (rollout_bytes, file_mtime_ms)
+        };
+        let tmeta = read_transcript_meta(&meta_transcript, meta_bytes, meta_mtime_ms, deadline);
 
         let recorded_ms = [
             record.last_modified_ms,
@@ -239,6 +377,7 @@ fn scan_store(
             tmeta.last_event_ms,
         ]
         .into_iter()
+        .filter(|ts| *ts > 0)
         .max()
         .unwrap_or(0);
         let updated_ms = if recorded_ms > 0 {
@@ -258,6 +397,9 @@ fn scan_store(
         } else {
             record.preview.clone()
         };
+        let parent_id = record.parent_conversation_id.trim();
+        let is_subagent = !parent_id.is_empty();
+        let resolved_store = resolve_session_store(store, &record);
         let title = pick_non_empty(&[
             record.title.as_str(),
             annotation.title.as_deref().unwrap_or(""),
@@ -268,19 +410,19 @@ fn scan_store(
             let trimmed = first_user_message.trim();
             (!trimmed.is_empty()).then(|| truncate_title(trimmed))
         })
+        .or_else(|| subagent_fallback_title(&record.agent_name, &tmeta.first_system_message))
         .unwrap_or_else(|| record.conversation_id.clone());
 
         let cwd = paths::strip_verbatim(&record.cwd);
         let cwd_display = paths::basename_display(&cwd);
-        let parent_id = record.parent_conversation_id.trim();
-        let (source, agent_nickname) = if !parent_id.is_empty() {
+        let (source, agent_nickname) = if is_subagent {
             let nickname = (!record.agent_name.trim().is_empty())
                 .then(|| record.agent_name.trim().to_string());
             (Some(format!("parent:{parent_id}")), nickname)
         } else {
-            (Some(store.to_string()), None)
+            (Some(resolved_store.to_string()), None)
         };
-        let resume_command = if store == "cli" {
+        let resume_command = if !is_subagent && resolved_store == "cli" {
             crate::fs_ops::session_resume_command(PROVIDER, &record.conversation_id)
         } else {
             String::new()
@@ -290,7 +432,7 @@ fn scan_store(
             provider: PROVIDER.into(),
             id: record.conversation_id.clone(),
             rollout_path: encode_locator(&SessionLocator {
-                store: store.to_string(),
+                store: resolved_store.to_string(),
                 root: root.to_string_lossy().into_owned(),
                 transcript: transcript.to_string_lossy().into_owned(),
                 session: record.conversation_id,
@@ -349,7 +491,7 @@ fn load_summaries_db(root: &Path) -> Vec<SummaryRecord> {
         }
     };
     let sql = format!(
-        "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
+        "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
         col_text("title"),
         col_text("preview"),
         col_int("step_count"),
@@ -358,6 +500,8 @@ fn load_summaries_db(root: &Path) -> Vec<SummaryRecord> {
         col_text("workspace_uris"),
         col_text("parent_conversation_id"),
         col_text("agent_name"),
+        col_text("source"),
+        col_text("app_data_dir"),
     );
 
     let Ok(mut stmt) = connection.prepare(&sql) else {
@@ -374,6 +518,8 @@ fn load_summaries_db(root: &Path) -> Vec<SummaryRecord> {
             row.get::<_, String>(6)?,
             row.get::<_, String>(7)?,
             row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
         ))
     }) else {
         return Vec::new();
@@ -391,6 +537,8 @@ fn load_summaries_db(root: &Path) -> Vec<SummaryRecord> {
             workspace_uris,
             mut parent_conversation_id,
             agent_name,
+            source,
+            app_data_dir,
         ) = row;
         if !is_safe_id(&conversation_id) {
             continue;
@@ -410,9 +558,67 @@ fn load_summaries_db(root: &Path) -> Vec<SummaryRecord> {
             cwd: parse_workspace_uris(&workspace_uris).unwrap_or_default(),
             parent_conversation_id: parent_conversation_id.trim().to_string(),
             agent_name: agent_name.trim().to_string(),
+            source: source.trim().to_string(),
+            app_data_dir: app_data_dir.trim().to_string(),
         });
     }
     out
+}
+
+fn resolve_session_store(default_store: &str, record: &SummaryRecord) -> &'static str {
+    let src = record.source.trim().to_ascii_uppercase();
+    let dir = record.app_data_dir.trim().to_ascii_lowercase();
+    if src.contains("CLI")
+        || dir == "antigravity-cli"
+        || dir.ends_with("/antigravity-cli")
+        || dir.ends_with("\\antigravity-cli")
+    {
+        "cli"
+    } else if dir == "antigravity"
+        || dir.ends_with("/antigravity")
+        || dir.ends_with("\\antigravity")
+    {
+        "app"
+    } else if default_store == "cli" {
+        "cli"
+    } else {
+        "app"
+    }
+}
+
+fn subagent_fallback_title(agent_name: &str, first_system_message: &str) -> Option<String> {
+    let name = agent_name.trim();
+    let brief = first_meaningful_line(first_system_message);
+    match (name.is_empty(), brief.is_empty()) {
+        (false, false) => Some(truncate_title(&format!("{name}: {brief}"))),
+        (false, true) => Some(truncate_title(name)),
+        (true, false) => Some(truncate_title(&brief)),
+        (true, true) => None,
+    }
+}
+
+fn first_meaningful_line(text: &str) -> String {
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip pure XML wrapper tags or markdown horizontal rules
+        if (trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.contains(' '))
+            || trimmed
+                .chars()
+                .all(|ch| matches!(ch, '-' | '=' | '*' | '_'))
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches(|ch: char| matches!(ch, '#' | '-' | '*' | '>' | ' '))
+            .trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+    String::new()
 }
 
 fn load_parent_map(connection: &Connection) -> HashMap<String, String> {
@@ -504,6 +710,22 @@ fn resolve_transcript_path(root: &Path, id: &str) -> Option<PathBuf> {
     compact.is_file().then_some(compact)
 }
 
+/// 元信息与 token 扫描优先使用同目录紧凑 `transcript.jsonl`（大小通常不到 `transcript_full.jsonl` 的一半），
+/// 缺失或为空时回退原路径。
+fn resolve_meta_transcript_path(transcript: &Path) -> PathBuf {
+    if transcript.file_name().and_then(|n| n.to_str()) == Some("transcript_full.jsonl") {
+        if let Some(parent) = transcript.parent() {
+            let compact = parent.join("transcript.jsonl");
+            if let Ok(meta) = fs::metadata(&compact) {
+                if meta.is_file() && meta.len() > 0 {
+                    return compact;
+                }
+            }
+        }
+    }
+    transcript.to_path_buf()
+}
+
 fn is_safe_id(id: &str) -> bool {
     let trimmed = id.trim();
     !trimmed.is_empty()
@@ -548,7 +770,7 @@ fn read_transcript_meta(
     meta
 }
 
-fn scan_header_prefix(trimmed: &str) -> &str {
+pub(crate) fn scan_header_prefix(trimmed: &str) -> &str {
     let limit = trimmed
         .find("\"content\"")
         .into_iter()
@@ -564,8 +786,14 @@ fn scan_header_prefix(trimmed: &str) -> &str {
     &trimmed[..end]
 }
 
-fn is_fast_skippable_generic_line(header: &str) -> bool {
+pub(crate) fn is_fast_skippable_generic_line(header: &str) -> bool {
     header.contains("\"type\":\"GENERIC\"") || header.contains("\"type\": \"GENERIC\"")
+}
+
+fn shrink_line_buffer_if_oversized(line: &mut String) {
+    if line.capacity() > LINE_BUFFER_SHRINK_THRESHOLD {
+        *line = String::with_capacity(LINE_BUFFER_BASE_CAPACITY);
+    }
 }
 
 fn extract_prefix_created_at_ms(header: &str) -> Option<i64> {
@@ -584,75 +812,83 @@ fn extract_prefix_created_at_ms(header: &str) -> Option<i64> {
 
 fn scan_transcript_file(path: &Path, full: bool) -> AppResult<TranscriptMeta> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut meta = TranscriptMeta {
         complete: full,
         ..TranscriptMeta::default()
     };
+    let mut line = String::with_capacity(LINE_BUFFER_BASE_CAPACITY.min(8192));
+    let mut line_no = 0usize;
 
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line?;
+    loop {
+        line.clear();
+        let read_bytes = reader.read_line(&mut line)?;
+        if read_bytes == 0 {
+            break;
+        }
+        line_no += 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let header = scan_header_prefix(trimmed);
-        if is_fast_skippable_generic_line(header) {
-            if let Some(ts) = extract_prefix_created_at_ms(header) {
-                if meta.created_at_ms == 0 {
-                    meta.created_at_ms = ts;
-                }
-                meta.last_event_ms = ts;
-            }
-            continue;
-        }
-        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(ts) = obj
-            .get("created_at")
-            .and_then(Value::as_str)
-            .and_then(parse_timestamp_ms)
-        {
-            if meta.created_at_ms == 0 {
-                meta.created_at_ms = ts;
-            }
-            meta.last_event_ms = ts;
-        }
-        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
-            "USER_INPUT" if meta.first_user_message.is_empty() => {
-                if let Some(content) = obj.get("content").and_then(Value::as_str) {
-                    let cleaned = unwrap_user_request(content);
-                    if !cleaned.is_empty() {
-                        meta.first_user_message = cleaned;
+        if !trimmed.is_empty() {
+            let header = scan_header_prefix(trimmed);
+            if is_fast_skippable_generic_line(header) {
+                if let Some(ts) = extract_prefix_created_at_ms(header) {
+                    if meta.created_at_ms == 0 {
+                        meta.created_at_ms = ts;
                     }
+                    meta.last_event_ms = ts;
                 }
-            }
-            "PLANNER_RESPONSE" => {
-                if let Some(model) = obj
-                    .get("model")
+            } else if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(ts) = obj
+                    .get("created_at")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
+                    .and_then(parse_timestamp_ms)
                 {
-                    meta.model = Some(model.to_string());
+                    if meta.created_at_ms == 0 {
+                        meta.created_at_ms = ts;
+                    }
+                    meta.last_event_ms = ts;
                 }
-                if full {
-                    meta.tokens_used += step_tokens(&obj);
+                match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "USER_INPUT" if meta.first_user_message.is_empty() => {
+                        if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                            let cleaned = unwrap_user_request(content);
+                            if !cleaned.is_empty() {
+                                meta.first_user_message = cleaned;
+                            }
+                        }
+                    }
+                    "SYSTEM_MESSAGE" if meta.first_system_message.is_empty() => {
+                        if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                            let trimmed_sys = content.trim();
+                            if !trimmed_sys.is_empty() {
+                                meta.first_system_message = trimmed_sys.chars().take(512).collect();
+                            }
+                        }
+                    }
+                    "PLANNER_RESPONSE" => {
+                        if let Some(model) = obj
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                        {
+                            meta.model = Some(model.to_string());
+                        }
+                        if full {
+                            meta.tokens_used += step_tokens(&obj);
+                        }
+                    }
+                    "CHECKPOINT" if full => {
+                        meta.tokens_used += step_tokens(&obj);
+                    }
+                    _ => {}
                 }
             }
-            "CHECKPOINT" if full => {
-                meta.tokens_used += step_tokens(&obj);
-            }
-            _ => {}
         }
+        shrink_line_buffer_if_oversized(&mut line);
 
-        if !full
-            && line_no + 1 >= HEAD_SCAN_MAX_LINES
-            && meta.created_at_ms > 0
-            && !meta.first_user_message.is_empty()
-            && meta.model.is_some()
-        {
+        // 头扫模式严格限制在 HEAD_SCAN_MAX_LINES 行内无条件退出，防止无 USER_INPUT 的子会话退化为全文件扫描。
+        if !full && line_no >= HEAD_SCAN_MAX_LINES {
             break;
         }
     }
@@ -841,14 +1077,242 @@ pub fn preview_range(locator: &str, offset: usize, limit: usize) -> AppResult<Ve
         return Ok(Vec::new());
     }
     let decoded = decode_locator(locator)?;
-    let needed = offset.saturating_add(limit);
-    let events = stream_transcript_events(&decoded, Some(needed))?;
-    Ok(events.into_iter().skip(offset).take(limit).collect())
+    let transcript_path = Path::new(&decoded.transcript);
+    let file_meta = fs::metadata(transcript_path)?;
+    let stamp = (file_meta.len(), modified_millis(&file_meta));
+
+    let checkpoint = lookup_preview_checkpoint(transcript_path, stamp, offset);
+    let mut file = File::open(transcript_path)?;
+    if checkpoint.byte_offset > 0 {
+        file.seek(SeekFrom::Start(checkpoint.byte_offset))?;
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(8192);
+    let mut byte_offset = checkpoint.byte_offset;
+    let mut line_idx = checkpoint.line_idx;
+    let mut event_idx = checkpoint.event_idx;
+    let mut pending_tools = checkpoint.pending_tools;
+    let mut new_checkpoints: Vec<PreviewCheckpoint> = Vec::new();
+    let mut next_checkpoint_at =
+        (event_idx / PREVIEW_CHECKPOINT_STRIDE + 1) * PREVIEW_CHECKPOINT_STRIDE;
+
+    let end_exclusive = offset.saturating_add(limit);
+    let mut result = Vec::with_capacity(limit.min(1024));
+    let mut step_events = Vec::with_capacity(8);
+
+    loop {
+        if event_idx >= end_exclusive {
+            break;
+        }
+        let line_start_offset = byte_offset;
+        let line_start_event_idx = event_idx;
+        let line_start_line_idx = line_idx;
+        let pending_before_line = if event_idx >= next_checkpoint_at
+            || (event_idx > checkpoint.event_idx && end_exclusive.saturating_sub(event_idx) <= 16)
+        {
+            Some(pending_tools.clone())
+        } else {
+            None
+        };
+
+        line.clear();
+        let read_bytes = reader.read_line(&mut line)?;
+        if read_bytes == 0 {
+            break;
+        }
+        byte_offset = byte_offset.saturating_add(read_bytes as u64);
+        line_idx += 1;
+        crate::operation_metrics::record(|c| {
+            c.read_bytes += read_bytes as u64;
+            c.parsed_lines += 1;
+        });
+
+        let should_save_stride = line_start_event_idx >= next_checkpoint_at;
+        let mut saved_line_checkpoint = false;
+        if should_save_stride {
+            if let Some(pending_snapshot) = pending_before_line.clone() {
+                new_checkpoints.push(PreviewCheckpoint {
+                    byte_offset: line_start_offset,
+                    line_idx: line_start_line_idx,
+                    event_idx: line_start_event_idx,
+                    pending_tools: pending_snapshot,
+                });
+                saved_line_checkpoint = true;
+                while next_checkpoint_at <= line_start_event_idx {
+                    next_checkpoint_at += PREVIEW_CHECKPOINT_STRIDE;
+                }
+            }
+        }
+
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                step_events.clear();
+                expand_step_value(
+                    &obj,
+                    line_start_line_idx,
+                    &decoded.store,
+                    &mut event_idx,
+                    &mut pending_tools,
+                    &mut step_events,
+                );
+                let crossed_end = event_idx > end_exclusive;
+                for event in step_events.drain(..) {
+                    if event.index >= offset && event.index < end_exclusive {
+                        result.push(event);
+                    }
+                }
+                if crossed_end {
+                    if !saved_line_checkpoint {
+                        if let Some(pending_snapshot) = pending_before_line {
+                            new_checkpoints.push(PreviewCheckpoint {
+                                byte_offset: line_start_offset,
+                                line_idx: line_start_line_idx,
+                                event_idx: line_start_event_idx,
+                                pending_tools: pending_snapshot,
+                            });
+                        }
+                    }
+                    break;
+                }
+                if event_idx == end_exclusive {
+                    new_checkpoints.push(PreviewCheckpoint {
+                        byte_offset,
+                        line_idx,
+                        event_idx,
+                        pending_tools: pending_tools.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+        shrink_line_buffer_if_oversized(&mut line);
+    }
+
+    if !new_checkpoints.is_empty() {
+        store_preview_checkpoints(transcript_path, stamp, new_checkpoints);
+    }
+    Ok(result)
+}
+
+fn lookup_preview_checkpoint(
+    path: &Path,
+    stamp: TranscriptStamp,
+    offset: usize,
+) -> PreviewCheckpoint {
+    let default = PreviewCheckpoint {
+        byte_offset: 0,
+        line_idx: 0,
+        event_idx: 0,
+        pending_tools: VecDeque::new(),
+    };
+    if offset == 0 {
+        return default;
+    }
+    let cache = preview_index_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some((cached_stamp, checkpoints)) = cache.get(path) else {
+        return default;
+    };
+    if *cached_stamp != stamp {
+        return default;
+    }
+    checkpoints
+        .iter()
+        .rev()
+        .find(|cp| cp.event_idx <= offset)
+        .cloned()
+        .unwrap_or(default)
+}
+
+fn store_preview_checkpoints(
+    path: &Path,
+    stamp: TranscriptStamp,
+    additions: Vec<PreviewCheckpoint>,
+) {
+    let mut cache = preview_index_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(path) && cache.len() >= PREVIEW_INDEX_CACHE_CAPACITY {
+        cache.clear();
+    }
+    let entry = cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| (stamp, Vec::new()));
+    if entry.0 != stamp {
+        entry.0 = stamp;
+        entry.1.clear();
+    }
+    for cp in additions {
+        if entry
+            .1
+            .iter()
+            .all(|existing| existing.event_idx != cp.event_idx)
+        {
+            entry.1.push(cp);
+        }
+    }
+    entry.1.sort_by_key(|cp| cp.event_idx);
 }
 
 pub(crate) fn load_preview_events_from_locator(locator: &str) -> AppResult<Vec<PreviewEvent>> {
     let decoded = decode_locator(locator)?;
-    stream_transcript_events(&decoded, None)
+    let mut events = Vec::new();
+    stream_events(&decoded, |event| {
+        events.push(event);
+        Ok(true)
+    })?;
+    Ok(events)
+}
+
+/// 逐行流式展开 Antigravity transcript 事件；回调返回 `Ok(false)` 时提前停止。
+pub(crate) fn stream_events<F>(locator: &SessionLocator, mut on_event: F) -> AppResult<()>
+where
+    F: FnMut(PreviewEvent) -> AppResult<bool>,
+{
+    let file = File::open(&locator.transcript)?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(8192);
+    let mut line_idx = 0usize;
+    let mut event_idx = 0usize;
+    let mut pending_tools: VecDeque<(String, String)> = VecDeque::new();
+    let mut step_events = Vec::with_capacity(8);
+
+    loop {
+        line.clear();
+        let read_bytes = reader.read_line(&mut line)?;
+        if read_bytes == 0 {
+            break;
+        }
+        let current_line_idx = line_idx;
+        line_idx += 1;
+        crate::operation_metrics::record(|c| {
+            c.read_bytes += read_bytes as u64;
+            c.parsed_lines += 1;
+        });
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                step_events.clear();
+                expand_step_value(
+                    &obj,
+                    current_line_idx,
+                    &locator.store,
+                    &mut event_idx,
+                    &mut pending_tools,
+                    &mut step_events,
+                );
+                for event in step_events.drain(..) {
+                    if !on_event(event)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        shrink_line_buffer_if_oversized(&mut line);
+    }
+    Ok(())
 }
 
 pub fn preview_user_prompts(locator: &str) -> AppResult<UserPromptList> {
@@ -880,7 +1344,8 @@ pub fn preview_meta(locator: &str) -> AppResult<SessionMetaBrief> {
     }
     let cwd = paths::strip_verbatim(&cwd);
 
-    let meta = scan_transcript_file(transcript, false).unwrap_or_default();
+    let meta_transcript = resolve_meta_transcript_path(transcript);
+    let meta = scan_transcript_file(&meta_transcript, false).unwrap_or_default();
     let timestamp = if meta.created_at_ms > 0 {
         timestamp_from_millis(meta.created_at_ms)
     } else {
@@ -890,11 +1355,16 @@ pub fn preview_meta(locator: &str) -> AppResult<SessionMetaBrief> {
         })
     };
 
+    let resolved_store = summary
+        .as_ref()
+        .map(|row| resolve_session_store(&decoded.store, row))
+        .unwrap_or(if decoded.store == "cli" { "cli" } else { "app" });
+
     Ok(SessionMetaBrief {
         id: Some(decoded.session),
         timestamp,
         cwd: (!cwd.is_empty()).then_some(cwd),
-        originator: Some(if decoded.store == "cli" {
+        originator: Some(if resolved_store == "cli" {
             "Antigravity CLI".into()
         } else {
             "Antigravity App".into()
@@ -908,46 +1378,11 @@ pub fn preview_meta(locator: &str) -> AppResult<SessionMetaBrief> {
     })
 }
 
-fn stream_transcript_events(
-    locator: &SessionLocator,
-    stop_after: Option<usize>,
-) -> AppResult<Vec<PreviewEvent>> {
-    let file = File::open(&locator.transcript)?;
-    let reader = BufReader::new(file);
-    let mut events = Vec::new();
-    let mut pending_tools: VecDeque<(String, String)> = VecDeque::new();
-
-    for (line_idx, line) in reader.lines().enumerate() {
-        if stop_after.is_some_and(|needed| events.len() >= needed) {
-            break;
-        }
-        let line = line?;
-        crate::operation_metrics::record(|c| {
-            c.read_bytes += line.len() as u64;
-            c.parsed_lines += 1;
-        });
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        expand_transcript_step(
-            &obj,
-            line_idx,
-            &locator.store,
-            &mut pending_tools,
-            &mut events,
-        );
-    }
-    Ok(events)
-}
-
-fn expand_transcript_step(
+pub(crate) fn expand_step_value(
     obj: &Value,
     line_idx: usize,
     store: &str,
+    next_event_index: &mut usize,
     pending_tools: &mut VecDeque<(String, String)>,
     events: &mut Vec<PreviewEvent>,
 ) {
@@ -970,9 +1405,10 @@ fn expand_transcript_step(
         "USER_INPUT" => {
             pending_tools.clear();
             let raw_content = obj.get("content").and_then(Value::as_str).unwrap_or("");
-            let text = unwrap_user_request(raw_content);
-            let media = extract_media_attachments(obj.get("media"));
-            if text.is_empty() && media.is_empty() {
+            let base_text = unwrap_user_request(raw_content);
+            let media_parts = extract_media_parts(obj.get("media"));
+            let text = append_attachment_markers(base_text, &media_parts.non_image_markers);
+            if text.is_empty() && media_parts.entries.is_empty() {
                 return;
             }
             let uuid = next_uuid();
@@ -981,18 +1417,24 @@ fn expand_transcript_step(
                 "step_index": step_index,
                 "step_type": step_type,
             });
-            if !media.is_empty() {
-                origin["media"] = Value::Array(media);
+            if !media_parts.entries.is_empty() {
+                origin["media"] = Value::Array(media_parts.entries);
             }
+            let mut content_blocks = Vec::new();
+            if !text.is_empty() || media_parts.image_blocks.is_empty() {
+                content_blocks.push(json!({ "type": "text", "text": text }));
+            }
+            content_blocks.extend(media_parts.image_blocks);
             push_claude_event(
                 events,
+                next_event_index,
                 json!({
                     "type": "user",
                     "timestamp": created_at,
                     "uuid": uuid,
                     "message": {
                         "role": "user",
-                        "content": [{ "type": "text", "text": text }],
+                        "content": content_blocks,
                     },
                     "antigravity": origin,
                 }),
@@ -1015,6 +1457,8 @@ fn expand_transcript_step(
                 origin
             };
 
+            let mut emitted_any = false;
+
             if let Some(thinking) = obj
                 .get("thinking")
                 .and_then(Value::as_str)
@@ -1024,6 +1468,7 @@ fn expand_transcript_step(
                 let uuid = next_uuid();
                 push_claude_event(
                     events,
+                    next_event_index,
                     json!({
                         "type": "assistant",
                         "timestamp": created_at,
@@ -1035,6 +1480,7 @@ fn expand_transcript_step(
                         "antigravity": base_origin(),
                     }),
                 );
+                emitted_any = true;
             }
 
             if let Some(content) = obj
@@ -1056,6 +1502,7 @@ fn expand_transcript_step(
                 }
                 push_claude_event(
                     events,
+                    next_event_index,
                     json!({
                         "type": "assistant",
                         "timestamp": created_at,
@@ -1067,6 +1514,7 @@ fn expand_transcript_step(
                         "antigravity": origin,
                     }),
                 );
+                emitted_any = true;
             }
 
             if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
@@ -1078,10 +1526,11 @@ fn expand_transcript_step(
                         .to_string();
                     let tool_id = format!("ag_{step_index}_{call_idx}");
                     pending_tools.push_back((tool_id.clone(), name.clone()));
-                    let input = normalize_tool_args(call.get("args"));
+                    let input = normalize_tool_args(&name, call.get("args"));
                     let uuid = next_uuid();
                     push_claude_event(
                         events,
+                        next_event_index,
                         json!({
                             "type": "assistant",
                             "timestamp": created_at,
@@ -1098,7 +1547,43 @@ fn expand_transcript_step(
                             "antigravity": base_origin(),
                         }),
                     );
+                    emitted_any = true;
                 }
+            }
+
+            let planner_error = obj
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    (status.eq_ignore_ascii_case("ERROR") && !emitted_any)
+                        .then(|| "模型响应错误".to_string())
+                });
+            if let Some(err_text) = planner_error {
+                let uuid = next_uuid();
+                let mut origin = base_origin();
+                if !status.is_empty() {
+                    origin["status"] = json!(status);
+                }
+                let idx = *next_event_index;
+                *next_event_index += 1;
+                events.push(PreviewEvent {
+                    index: idx,
+                    timestamp: created_at.to_string(),
+                    role: "other".into(),
+                    kind: "turn_error".into(),
+                    text_summary: truncate_summary(&err_text, 200),
+                    raw: json!({
+                        "type": "turn_error",
+                        "timestamp": created_at,
+                        "uuid": uuid,
+                        "error": err_text,
+                        "content": Value::Null,
+                        "antigravity": origin,
+                    }),
+                });
             }
         }
         "GENERIC" => {
@@ -1109,8 +1594,11 @@ fn expand_transcript_step(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let media = extract_media_attachments(obj.get("media"));
-            let result_text = combine_content_and_error(content, error_str);
+            let media_parts = extract_media_parts(obj.get("media"));
+            let result_text = append_attachment_markers(
+                combine_content_and_error(content, error_str),
+                &media_parts.non_image_markers,
+            );
             let is_error = error_str.is_some() || status.eq_ignore_ascii_case("ERROR");
             let uuid = next_uuid();
             let mut origin = json!({
@@ -1122,11 +1610,12 @@ fn expand_transcript_step(
             if !tool_name.is_empty() {
                 origin["tool_name"] = json!(tool_name);
             }
-            if !media.is_empty() {
-                origin["media"] = Value::Array(media);
+            if !media_parts.entries.is_empty() {
+                origin["media"] = Value::Array(media_parts.entries);
             }
             push_claude_event(
                 events,
+                next_event_index,
                 json!({
                     "type": "user",
                     "timestamp": created_at,
@@ -1151,7 +1640,8 @@ fn expand_transcript_step(
             ])
             .unwrap_or_else(|| "未知错误".to_string());
             let uuid = next_uuid();
-            let idx = events.len();
+            let idx = *next_event_index;
+            *next_event_index += 1;
             events.push(PreviewEvent {
                 index: idx,
                 timestamp: created_at.to_string(),
@@ -1173,26 +1663,43 @@ fn expand_transcript_step(
             });
         }
         "CHECKPOINT" | "SYSTEM_MESSAGE" => {
-            let content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+            let raw_content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+            let media_parts = extract_media_parts(obj.get("media"));
+            let text =
+                append_attachment_markers(raw_content.to_string(), &media_parts.non_image_markers);
             let kind = if step_type == "CHECKPOINT" {
                 "checkpoint"
             } else {
                 "system_message"
             };
             let uuid = next_uuid();
+            let mut origin = json!({
+                "store": store,
+                "step_index": step_index,
+                "step_type": step_type,
+            });
+            if !media_parts.entries.is_empty() {
+                origin["media"] = Value::Array(media_parts.entries);
+            }
+            let mut content_blocks = Vec::new();
+            if !text.is_empty() {
+                content_blocks.push(json!({ "type": "text", "text": text }));
+            }
+            content_blocks.extend(media_parts.image_blocks);
             push_claude_event(
                 events,
+                next_event_index,
                 json!({
                     "type": kind,
                     "timestamp": created_at,
                     "uuid": uuid,
                     "isMeta": true,
-                    "content": content,
-                    "antigravity": {
-                        "store": store,
-                        "step_index": step_index,
-                        "step_type": step_type,
+                    "content": text,
+                    "message": {
+                        "role": "system",
+                        "content": content_blocks,
                     },
+                    "antigravity": origin,
                 }),
             );
         }
@@ -1201,6 +1708,7 @@ fn expand_transcript_step(
             let uuid = next_uuid();
             push_claude_event(
                 events,
+                next_event_index,
                 json!({
                     "type": if other.is_empty() { "unknown" } else { other },
                     "timestamp": created_at,
@@ -1218,8 +1726,9 @@ fn expand_transcript_step(
     }
 }
 
-fn push_claude_event(events: &mut Vec<PreviewEvent>, raw: Value) {
-    if let Some(event) = crate::claude_sessions::classify_preview(events.len(), raw) {
+fn push_claude_event(events: &mut Vec<PreviewEvent>, next_event_index: &mut usize, raw: Value) {
+    if let Some(event) = crate::claude_sessions::classify_preview(*next_event_index, raw) {
+        *next_event_index += 1;
         events.push(event);
     }
 }
@@ -1238,15 +1747,66 @@ fn combine_content_and_error(content: &str, error: Option<&str>) -> String {
     format!("{trimmed}\n\nError: {err}")
 }
 
-fn normalize_tool_args(args: Option<&Value>) -> Value {
+fn is_raw_text_arg_key(tool_name: &str, key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "content"
+            | "target"
+            | "replacement"
+            | "targetcontent"
+            | "replacementcontent"
+            | "codecontent"
+            | "commandline"
+            | "command"
+            | "cmd"
+            | "text"
+            | "message"
+            | "prompt"
+            | "brief"
+            | "summary"
+            | "query"
+            | "body"
+            | "input"
+            | "patch"
+            | "old_string"
+            | "new_string"
+            | "oldstring"
+            | "newstring"
+            | "diff"
+            | "script"
+            | "code"
+            | "stdout"
+            | "stderr"
+            | "output"
+            | "description"
+            | "reason"
+    ) {
+        return true;
+    }
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) && matches!(lower.as_str(), "data" | "value" | "contents")
+}
+
+fn normalize_tool_args(tool_name: &str, args: Option<&Value>) -> Value {
     let Some(Value::Object(map)) = args else {
         return args.cloned().unwrap_or(Value::Null);
     };
     let mut out = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
         let normalized = match value {
-            Value::String(raw) => {
-                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| value.clone())
+            Value::String(raw) if !is_raw_text_arg_key(tool_name, key) => {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Null) => value.clone(),
+                    Ok(parsed) => parsed,
+                    Err(_) => value.clone(),
+                }
             }
             other => other.clone(),
         };
@@ -1255,13 +1815,27 @@ fn normalize_tool_args(args: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-fn extract_media_attachments(media: Option<&Value>) -> Vec<Value> {
-    let Some(Value::Array(items)) = media else {
-        return Vec::new();
+struct MediaParts {
+    entries: Vec<Value>,
+    image_blocks: Vec<Value>,
+    non_image_markers: Vec<String>,
+}
+
+fn extract_media_parts(media: Option<&Value>) -> MediaParts {
+    let mut parts = MediaParts {
+        entries: Vec::new(),
+        image_blocks: Vec::new(),
+        non_image_markers: Vec::new(),
     };
-    let mut out = Vec::new();
+    let Some(Value::Array(items)) = media else {
+        return parts;
+    };
     for item in items {
-        let mime = item.get("mime_type").and_then(Value::as_str).unwrap_or("");
+        let raw_mime = item
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let Some(uri) = item
             .get("uri")
             .and_then(Value::as_str)
@@ -1270,23 +1844,88 @@ fn extract_media_attachments(media: Option<&Value>) -> Vec<Value> {
         else {
             continue;
         };
-        let is_image = mime.starts_with("image/") || has_image_extension(uri);
-        if !is_image {
-            continue;
-        }
         let local_path = if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") {
             file_uri_to_local_path(uri).unwrap_or_else(|| uri.to_string())
         } else {
             paths::strip_verbatim(uri)
         };
         let name = paths::basename_display(&local_path);
-        out.push(json!({
+        let is_image = raw_mime.starts_with("image/")
+            || ((raw_mime.is_empty() || raw_mime == "application/octet-stream")
+                && has_image_extension(&local_path));
+        let mime = if is_image {
+            if raw_mime.starts_with("image/") {
+                raw_mime.to_string()
+            } else {
+                infer_mime_from_extension(&local_path).to_string()
+            }
+        } else if !raw_mime.is_empty() && raw_mime != "application/octet-stream" {
+            raw_mime.to_string()
+        } else {
+            infer_mime_from_extension(&local_path).to_string()
+        };
+
+        parts.entries.push(json!({
             "name": name,
             "path": local_path,
             "mime_type": mime,
         }));
+        if is_image {
+            parts.image_blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "local_file",
+                    "media_type": mime,
+                    "path": local_path,
+                    "name": name,
+                },
+            }));
+        } else {
+            parts
+                .non_image_markers
+                .push(format!("[附件: {mime} · {name}]"));
+        }
     }
-    out
+    parts
+}
+
+fn append_attachment_markers(mut base: String, markers: &[String]) -> String {
+    if markers.is_empty() {
+        return base;
+    }
+    let joined = markers.join("\n");
+    if base.trim().is_empty() {
+        joined
+    } else {
+        base.push_str("\n\n");
+        base.push_str(&joined);
+        base
+    }
+}
+
+fn infer_mime_from_extension(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 fn has_image_extension(path: &str) -> bool {
@@ -1439,7 +2078,8 @@ pub(crate) fn parse_timestamp_ms(raw: &str) -> Option<i64> {
         }
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
-        return Some(dt.timestamp_millis());
+        let millis = dt.timestamp_millis();
+        return (millis > 0).then_some(millis);
     }
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
@@ -1447,7 +2087,8 @@ pub(crate) fn parse_timestamp_ms(raw: &str) -> Option<i64> {
         "%Y-%m-%d %H:%M:%S",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(naive.and_utc().timestamp_millis());
+            let millis = naive.and_utc().timestamp_millis();
+            return (millis > 0).then_some(millis);
         }
     }
     None
@@ -1489,12 +2130,12 @@ fn truncate_summary(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn encode_locator(locator: &SessionLocator) -> AppResult<String> {
+pub(crate) fn encode_locator(locator: &SessionLocator) -> AppResult<String> {
     let raw = serde_json::to_vec(locator)?;
     Ok(format!("{LOCATOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
 }
 
-pub(crate) fn decode_locator(value: &str) -> AppResult<SessionLocator> {
+pub(crate) fn decode_locator_raw(value: &str) -> AppResult<SessionLocator> {
     let encoded = value
         .strip_prefix(LOCATOR_PREFIX)
         .ok_or_else(|| AppError::Path("Antigravity 会话定位符格式无效".into()))?;
@@ -1505,13 +2146,93 @@ pub(crate) fn decode_locator(value: &str) -> AppResult<SessionLocator> {
     if locator.session.trim().is_empty() {
         return Err(AppError::Path("Antigravity 会话定位符缺少会话 id".into()));
     }
-    if !Path::new(&locator.transcript).is_file() {
+    Ok(locator)
+}
+
+/// 从 `antigravity:` 定位符解析出适合“打开目录/定位文件”的本地真实路径（优先 `brain/<session>` 目录，
+/// 回退 `transcript_full.jsonl` 所在目录或根目录）。
+pub(crate) fn decode_locator_path_for_reveal(value: &str) -> Option<PathBuf> {
+    let locator = decode_locator_raw(value).ok()?;
+    let root = PathBuf::from(&locator.root);
+    let brain_session = root.join("brain").join(&locator.session);
+    if brain_session.is_dir() {
+        return Some(brain_session);
+    }
+    let transcript = PathBuf::from(&locator.transcript);
+    if let Some(parent) = transcript.parent().filter(|p| p.is_dir()) {
+        return Some(parent.to_path_buf());
+    }
+    root.is_dir().then_some(root)
+}
+
+/// 从真实 `transcript_full.jsonl` / `transcript.jsonl` 文件路径构造 `SessionLocator`。
+pub(crate) fn locator_from_transcript_path(path: &Path) -> AppResult<SessionLocator> {
+    let cleaned = PathBuf::from(paths::strip_verbatim(&path.to_string_lossy()));
+    if !cleaned.is_file() {
         return Err(AppError::Path(format!(
             "Antigravity 会话日志不存在: {}",
-            locator.transcript
+            cleaned.display()
         )));
     }
-    Ok(locator)
+    let ext = cleaned.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ext.eq_ignore_ascii_case("jsonl") {
+        return Err(AppError::Path("Antigravity 会话定位符格式无效".into()));
+    }
+    // 典型布局：<root>/brain/<session>/.system_generated/logs/transcript_full.jsonl
+    let mut session = String::new();
+    let mut root = cleaned.parent().map(Path::to_path_buf).unwrap_or_default();
+    let components: Vec<_> = cleaned.ancestors().collect();
+    for (idx, ancestor) in components.iter().enumerate() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("brain") && idx > 0 {
+            if let Some(session_name) = components[idx - 1].file_name().and_then(|n| n.to_str()) {
+                session = session_name.to_string();
+            }
+            if let Some(parent) = ancestor.parent() {
+                root = parent.to_path_buf();
+            }
+            break;
+        }
+    }
+    if session.trim().is_empty() {
+        session = cleaned
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("antigravity-session")
+            .to_string();
+    }
+    let store = if root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("antigravity-cli"))
+    {
+        "cli"
+    } else {
+        "app"
+    };
+    Ok(SessionLocator {
+        store: store.to_string(),
+        root: root.to_string_lossy().into_owned(),
+        transcript: cleaned.to_string_lossy().into_owned(),
+        session,
+    })
+}
+
+pub(crate) fn decode_locator(value: &str) -> AppResult<SessionLocator> {
+    if value.starts_with(LOCATOR_PREFIX) {
+        let locator = decode_locator_raw(value)?;
+        if !Path::new(&locator.transcript).is_file() {
+            return Err(AppError::Path(format!(
+                "Antigravity 会话日志不存在: {}",
+                locator.transcript
+            )));
+        }
+        return Ok(locator);
+    }
+    let path = Path::new(value.trim());
+    if path.is_file() {
+        return locator_from_transcript_path(path);
+    }
+    Err(AppError::Path("Antigravity 会话定位符格式无效".into()))
 }
 
 fn open_readonly(path: &Path) -> AppResult<Connection> {
@@ -1792,7 +2513,7 @@ mod tests {
         assert_eq!(shared_item.model.as_deref(), Some("gemini-4-neon-xhigh"));
         assert_eq!(
             shared_item.resume_command,
-            format!("agy --conversation {shared_id}")
+            format!("agy --resume {shared_id}")
         );
         assert_eq!(shared_item.source.as_deref(), Some("cli"));
         assert!(shared_item.agent_nickname.is_none());
@@ -1803,6 +2524,7 @@ mod tests {
             Some(format!("parent:{shared_id}").as_str())
         );
         assert_eq!(subagent_item.agent_nickname.as_deref(), Some("Researcher"));
+        assert_eq!(subagent_item.resume_command, "");
 
         // Passing the same directory for both cli_dir and app_dir must not duplicate or fail
         let same_list = list_sessions(&cli_dir, &cli_dir).unwrap();
@@ -1998,5 +2720,350 @@ mod tests {
         assert_eq!(stats_list.len(), 1);
         assert_eq!(stats_list[0].tokens_used, 200);
         assert_eq!(stats_list[0].model.as_deref(), Some("gemini-4-neon-xhigh"));
+    }
+
+    #[test]
+    fn head_scan_breaks_at_max_lines_for_subagent_without_user_input() {
+        let tmp = TestDir::new("subagent-head-scan");
+        let id = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+        let mut lines = vec![
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-01T00:00:00Z",
+                "content": "Inspect dashboard layout and report issues"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:01Z",
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 50
+            }),
+        ];
+        for i in 2..50 {
+            lines.push(json!({
+                "step_index": i,
+                "type": "GENERIC",
+                "created_at": "2026-12-01T00:00:02Z",
+                "content": "intermediate output"
+            }));
+        }
+        lines.push(json!({
+            "step_index": 50,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T00:05:00Z",
+            "model": "gemini-4-late-model",
+            "input_tokens": 999
+        }));
+        let transcript = write_transcript(tmp.path(), id, &lines, false);
+
+        let head = scan_transcript_file(&transcript, false).unwrap();
+        assert!(!head.complete);
+        assert_eq!(head.model.as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(head.tokens_used, 0);
+        assert!(head
+            .first_system_message
+            .contains("Inspect dashboard layout"));
+
+        let full = scan_transcript_file(&transcript, true).unwrap();
+        assert!(full.complete);
+        assert_eq!(full.model.as_deref(), Some("gemini-4-late-model"));
+        assert_eq!(full.tokens_used, 1049);
+    }
+
+    #[test]
+    fn preserves_json_string_tool_args_planner_errors_and_media_attachments() {
+        let tmp = TestDir::new("args-errors-media");
+        let cli_dir = tmp.path().join("antigravity-cli");
+        let app_dir = tmp.path().join("antigravity");
+        let id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+        let pkg_json = r#"{"name":"cc-sessions","version":"0.7.7"}"#;
+        let full_path = write_transcript(
+            &cli_dir,
+            id,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "content": "System instructions",
+                    "media": [
+                        {"mime_type": "image/png", "uri": "C:/tmp/sys.png"},
+                        {"mime_type": "video/mp4", "uri": "C:/tmp/demo.mp4"}
+                    ]
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-01T00:00:01Z",
+                    "content": "<USER_REQUEST>\nwrite package.json\n</USER_REQUEST>",
+                    "media": [{"mime_type": "application/pdf", "uri": "C:/tmp/spec.pdf"}]
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-01T00:00:02Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 300,
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": "/work/package.json", "Content": pkg_json}},
+                        {"name": "edit_file", "args": {"Path": "/work/package.json", "Target": pkg_json, "Replacement": r#"{"name":"updated"}"#}}
+                    ],
+                    "status": "ERROR",
+                    "error": "rate limit exceeded"
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "created_at": "2026-12-01T00:00:03Z",
+                    "content": "screenshot captured",
+                    "media": [
+                        {"mime_type": "image/webp", "uri": "C:/tmp/shot.webp"},
+                        {"mime_type": "application/zip", "uri": "C:/tmp/archive.zip"}
+                    ]
+                }),
+            ],
+            false,
+        );
+        // Also create compact transcript.jsonl sibling and verify meta scan prefers it
+        let compact_path = write_transcript(
+            &cli_dir,
+            id,
+            &[
+                json!({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-01T00:00:01Z", "content": "write package.json"}),
+                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-01T00:00:02Z", "model": "gemini-4-neon-xhigh", "input_tokens": 300}),
+            ],
+            true,
+        );
+        assert_eq!(resolve_meta_transcript_path(&full_path), compact_path);
+
+        let list = list_sessions(&cli_dir, &app_dir).unwrap();
+        let events = preview_range(&list[0].rollout_path, 0, 50).unwrap();
+
+        // Event 0: SYSTEM_MESSAGE with image content block, antigravity.media, and non-image marker
+        assert_eq!(events[0].role, "meta");
+        assert_eq!(events[0].kind, "system_message");
+        assert_eq!(events[0].raw["message"]["role"], "system");
+        assert!(events[0].raw["content"]
+            .as_str()
+            .unwrap()
+            .contains("[附件: video/mp4 · demo.mp4]"));
+        assert_eq!(
+            events[0].raw["antigravity"]["media"][0]["path"],
+            "C:/tmp/sys.png"
+        );
+        assert_eq!(events[0].raw["message"]["content"][1]["type"], "image");
+
+        // Event 1: USER_INPUT with PDF attachment marker
+        assert_eq!(events[1].role, "user");
+        assert!(events[1].raw["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[附件: application/pdf · spec.pdf]"));
+
+        // Event 2 & 3: write_file.Content & edit_file.Target stay strings (not parsed into objects)
+        assert_eq!(
+            events[2].raw["message"]["content"][0]["input"]["Content"],
+            Value::String(pkg_json.into())
+        );
+        assert_eq!(
+            events[3].raw["message"]["content"][0]["input"]["Target"],
+            Value::String(pkg_json.into())
+        );
+
+        // Event 4: PLANNER_RESPONSE.error emitted as turn_error
+        assert_eq!(events[4].kind, "turn_error");
+        assert_eq!(events[4].raw["error"], "rate limit exceeded");
+
+        // Event 5: GENERIC tool_result retains image in antigravity.media and zip marker
+        assert_eq!(events[5].role, "tool_result");
+        assert_eq!(
+            events[5].raw["antigravity"]["media"][0]["path"],
+            "C:/tmp/shot.webp"
+        );
+        assert!(events[5].raw["message"]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[附件: application/zip · archive.zip]"));
+    }
+
+    #[test]
+    fn handles_go_zero_time_source_columns_and_subagent_fallback_titles() {
+        assert!(parse_timestamp_ms("0001-01-01 00:00:00+00:00").is_none());
+        assert!(parse_timestamp_ms("1970-01-01T00:00:00Z").is_none());
+
+        let tmp = TestDir::new("source-and-subagent-title");
+        let cli_dir = tmp.path().join("empty-cli");
+        let app_dir = tmp.path().join("antigravity");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let cli_in_app_db_id = "12121212-1212-1212-1212-121212121212";
+        let subagent_id = "34343434-3434-3434-3434-343434343434";
+
+        write_transcript(
+            &app_dir,
+            cli_in_app_db_id,
+            &[json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T01:00:00Z",
+                "content": "cli session synced in app db"
+            })],
+            false,
+        );
+        write_transcript(
+            &app_dir,
+            subagent_id,
+            &[json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-01T02:00:00Z",
+                "content": "<SYSTEM_MESSAGE>\nVerify mobile drawer layout\nSecond detail line"
+            })],
+            false,
+        );
+
+        let conn = Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                last_user_input_time DATETIME NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'CLI via App DB', '', 3, '2026-12-01 01:00:00+00:00', '2026-12-01 01:00:00+00:00', '[\"file:///tmp/p\"]', '', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'antigravity-cli')",
+            [cli_in_app_db_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '', 7, '2026-12-01 02:00:00+00:00', '0001-01-01 00:00:00+00:00', '[\"file:///tmp/p\"]', ?2, 'browser', '', 'antigravity')",
+            [subagent_id, cli_in_app_db_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Even though cli_dir does not exist, app_dir sessions load cleanly
+        let list = list_sessions(&cli_dir, &app_dir).unwrap();
+        assert_eq!(list.len(), 2);
+
+        let cli_item = list.iter().find(|s| s.id == cli_in_app_db_id).unwrap();
+        assert_eq!(cli_item.source.as_deref(), Some("cli"));
+        assert_eq!(
+            cli_item.resume_command,
+            format!("agy --resume {cli_in_app_db_id}")
+        );
+        assert_eq!(cli_item.logs_count, 3);
+
+        let sub = list.iter().find(|s| s.id == subagent_id).unwrap();
+        assert_eq!(
+            sub.source.as_deref(),
+            Some(format!("parent:{cli_in_app_db_id}").as_str())
+        );
+        assert_eq!(sub.agent_nickname.as_deref(), Some("browser"));
+        assert_eq!(sub.title, "browser: Verify mobile drawer layout");
+        assert_eq!(sub.resume_command, "");
+        assert!(sub.updated_at > 0);
+    }
+
+    #[test]
+    fn paged_preview_range_matches_full_stream_across_checkpoints() {
+        let tmp = TestDir::new("paged-checkpoints");
+        let id = "56565656-5656-5656-5656-565656565656";
+        let mut lines = Vec::new();
+        for turn in 0..120 {
+            lines.push(json!({
+                "step_index": turn * 3,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T00:00:00Z",
+                "content": format!("turn {turn}")
+            }));
+            lines.push(json!({
+                "step_index": turn * 3 + 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T00:00:01Z",
+                "thinking": format!("think {turn}"),
+                "content": format!("reply {turn}"),
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/x"}}]
+            }));
+            lines.push(json!({
+                "step_index": turn * 3 + 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-01T00:00:02Z",
+                "content": format!("output {turn}")
+            }));
+        }
+        let transcript = write_transcript(tmp.path(), id, &lines, false);
+        let locator = encode_locator(&SessionLocator {
+            store: "app".into(),
+            root: tmp.path().to_string_lossy().into_owned(),
+            transcript: transcript.to_string_lossy().into_owned(),
+            session: id.into(),
+        })
+        .unwrap();
+
+        let full = load_preview_events_from_locator(&locator).unwrap();
+        assert_eq!(full.len(), 600); // 120 * (user + thinking + text + tool_call + tool_result)
+
+        for page_size in [13usize, 137usize] {
+            let mut collected = Vec::new();
+            let mut offset = 0;
+            loop {
+                let page = preview_range(&locator, offset, page_size).unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                offset += page.len();
+                collected.extend(page);
+            }
+            assert_eq!(collected.len(), full.len());
+            for (got, expected) in collected.iter().zip(full.iter()) {
+                assert_eq!(got.index, expected.index);
+                assert_eq!(got.role, expected.role);
+                assert_eq!(got.kind, expected.kind);
+                assert_eq!(got.raw, expected.raw);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_single_dir_and_plain_transcript_locator_work_independently() {
+        let tmp = TestDir::new("single-dir-validate");
+        let missing = tmp.path().join("does-not-exist");
+        assert_eq!(validate_single_dir(&missing).unwrap(), (false, false, 0));
+
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(validate_single_dir(&empty).unwrap(), (false, false, 0));
+
+        let store = tmp.path().join("store");
+        let id = "78787878-7878-7878-7878-787878787878";
+        let transcript = write_transcript(
+            &store,
+            id,
+            &[
+                json!({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-01T00:00:00Z", "content": "hi"}),
+            ],
+            false,
+        );
+        assert_eq!(validate_single_dir(&store).unwrap(), (true, false, 1));
+
+        // Direct transcript path decoding
+        let decoded = decode_locator(&transcript.to_string_lossy()).unwrap();
+        assert_eq!(decoded.session, id);
+        let encoded = encode_locator(&decoded).unwrap();
+        let reveal_path = decode_locator_path_for_reveal(&encoded).unwrap();
+        assert_eq!(reveal_path, store.join("brain").join(id));
     }
 }

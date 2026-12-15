@@ -35,6 +35,7 @@ pub fn start_content_search(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     query: String,
     rollout_paths: Vec<String>,
     raw_events: Option<bool>,
@@ -47,6 +48,7 @@ pub fn start_content_search(
             opencode_dir,
             cursor_dir,
             antigravity_dir,
+            antigravity_app_dir,
         ),
         query,
         rollout_paths,
@@ -791,6 +793,8 @@ pub async fn convert_session_provider(
     claude_dir: Option<String>,
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
+    antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     source_provider: String,
     target_provider: Option<String>,
     rollout_path: String,
@@ -800,7 +804,14 @@ pub async fn convert_session_provider(
     let lock = lock.inner().clone();
     run_blocking(move || {
         crate::convert::convert_session_with_target(
-            provider_dirs(codex_dir, claude_dir, opencode_dir, cursor_dir),
+            provider_dirs_with_antigravity(
+                codex_dir,
+                claude_dir,
+                opencode_dir,
+                cursor_dir,
+                antigravity_dir,
+                antigravity_app_dir,
+            ),
             source_provider,
             target_provider,
             rollout_path,
@@ -1156,7 +1167,7 @@ fn provider_dirs(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
 ) -> ProviderDirs {
-    provider_dirs_with_antigravity(codex_dir, claude_dir, opencode_dir, cursor_dir, None)
+    provider_dirs_with_antigravity(codex_dir, claude_dir, opencode_dir, cursor_dir, None, None)
 }
 
 fn provider_dirs_with_antigravity(
@@ -1165,7 +1176,12 @@ fn provider_dirs_with_antigravity(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
 ) -> ProviderDirs {
+    let effective_app_dir = antigravity_app_dir
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(crate::antigravity_sessions::current_app_dir_override);
     ProviderDirs {
         codex_dir,
         claude_dir,
@@ -1173,7 +1189,7 @@ fn provider_dirs_with_antigravity(
         cursor_dir,
         cursor_agent_dir: None,
         antigravity_dir,
-        antigravity_app_dir: None,
+        antigravity_app_dir: effective_app_dir,
     }
 }
 
@@ -1185,6 +1201,7 @@ pub async fn list_sessions(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
 ) -> AppResult<Vec<SessionSummary>> {
     run_blocking(move || {
         crate::sessions::list_sessions_with_dirs(
@@ -1195,6 +1212,7 @@ pub async fn list_sessions(
                 opencode_dir,
                 cursor_dir,
                 antigravity_dir,
+                antigravity_app_dir,
             ),
         )
     })
@@ -1209,6 +1227,7 @@ pub async fn group_sessions_by_project(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
 ) -> AppResult<Vec<ProjectGroup>> {
     run_blocking(move || {
         crate::sessions::group_sessions_by_project_with_dirs(
@@ -1219,6 +1238,7 @@ pub async fn group_sessions_by_project(
                 opencode_dir,
                 cursor_dir,
                 antigravity_dir,
+                antigravity_app_dir,
             ),
         )
     })
@@ -1233,6 +1253,7 @@ pub async fn search_sessions(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     query: String,
 ) -> AppResult<Vec<SessionSummary>> {
     run_blocking(move || {
@@ -1244,6 +1265,7 @@ pub async fn search_sessions(
                 opencode_dir,
                 cursor_dir,
                 antigravity_dir,
+                antigravity_app_dir,
             ),
             query,
         )
@@ -1386,6 +1408,7 @@ pub async fn stats_snapshot(
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
     antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
     bucket: String,
@@ -1402,6 +1425,7 @@ pub async fn stats_snapshot(
                 opencode_dir,
                 cursor_dir,
                 antigravity_dir,
+                antigravity_app_dir,
             ),
             from_ts,
             to_ts,

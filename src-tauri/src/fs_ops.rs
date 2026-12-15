@@ -120,29 +120,45 @@ fn preview_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn reveal_cwd(cwd: String) -> AppResult<()> {
-    let cleaned = paths::strip_verbatim(&cwd);
-    let path = PathBuf::from(&cleaned);
+    let trimmed = cwd.trim();
+    let path = if trimmed.starts_with("antigravity:") {
+        crate::antigravity_sessions::decode_locator_path_for_reveal(trimmed)
+            .ok_or_else(|| AppError::NotFound(trimmed.to_string()))?
+    } else {
+        let cleaned = paths::strip_verbatim(trimmed);
+        PathBuf::from(&cleaned)
+    };
     if !path.exists() {
-        return Err(AppError::NotFound(cleaned));
+        return Err(AppError::NotFound(path.to_string_lossy().into_owned()));
     }
+    let is_file = path.is_file();
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .arg(&path)
-            .spawn()
-            .map_err(AppError::Io)?;
+        let mut cmd = Command::new("explorer");
+        if is_file {
+            cmd.arg(format!("/select,{}", path.to_string_lossy()));
+        } else {
+            cmd.arg(&path);
+        }
+        cmd.spawn().map_err(AppError::Io)?;
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(AppError::Io)?;
+        let mut cmd = Command::new("open");
+        if is_file {
+            cmd.arg("-R");
+        }
+        cmd.arg(&path).spawn().map_err(AppError::Io)?;
     }
     #[cfg(target_os = "linux")]
     {
+        let target = if is_file {
+            path.parent().unwrap_or(path.as_path())
+        } else {
+            path.as_path()
+        };
         Command::new("xdg-open")
-            .arg(&path)
+            .arg(target)
             .spawn()
             .map_err(AppError::Io)?;
     }
@@ -220,7 +236,7 @@ pub fn resume_command_text(
         // Cursor 的 IDE 会话没有命令行入口；只有 cursor-agent 的会话可以续聊，
         // 具体命令在 SessionSummary.resume_command 里按会话给出。
         "cursor" => String::new(),
-        "antigravity" => format!("agy --conversation {}", session_id),
+        "antigravity" => format!("agy --resume {}", session_id),
         other => return Err(AppError::Other(format!("不支持的 provider: {other}"))),
     };
     Ok(text)
@@ -458,6 +474,15 @@ mod tests {
             resume_command_text(Some("opencode".into()), "ses_test".into(), None)
                 .expect("OpenCode resume command"),
             "opencode --session ses_test"
+        );
+    }
+
+    #[test]
+    fn antigravity_resume_command_uses_resume_flag() {
+        assert_eq!(
+            resume_command_text(Some("antigravity".into()), "conv-123".into(), None)
+                .expect("Antigravity resume command"),
+            "agy --resume conv-123"
         );
     }
 }

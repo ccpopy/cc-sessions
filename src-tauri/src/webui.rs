@@ -41,6 +41,8 @@ pub struct WebuiConfig {
     pub cursor_dir_explicit: bool,
     pub antigravity_dir: String,
     pub antigravity_dir_explicit: bool,
+    pub antigravity_app_dir: String,
+    pub antigravity_app_dir_explicit: bool,
     pub codex_sqlite_dir: String,
     pub codex_sqlite_dir_explicit: bool,
 }
@@ -79,6 +81,9 @@ pub fn run(config: WebuiConfig) -> AppResult<()> {
     if !settings_exists || config.antigravity_dir_explicit {
         initial_settings.antigravity_dir = config.antigravity_dir;
     }
+    if !settings_exists || config.antigravity_app_dir_explicit {
+        initial_settings.antigravity_app_dir = config.antigravity_app_dir;
+    }
     if !settings_exists || config.codex_sqlite_dir_explicit {
         initial_settings.codex_sqlite_dir = config.codex_sqlite_dir;
     }
@@ -88,11 +93,13 @@ pub fn run(config: WebuiConfig) -> AppResult<()> {
         || config.opencode_dir_explicit
         || config.cursor_dir_explicit
         || config.antigravity_dir_explicit
+        || config.antigravity_app_dir_explicit
         || config.codex_sqlite_dir_explicit
     {
         settings::write_settings_file(&settings_file, &initial_settings)?;
     }
     settings::sync_codex_sqlite_override(&initial_settings);
+    settings::sync_antigravity_app_dir_override(&initial_settings);
 
     let state = Arc::new(WebuiState {
         settings: Mutex::new(initial_settings),
@@ -246,6 +253,7 @@ fn dispatch_invoke(state: &WebuiState, command: &str, args: Value) -> AppResult<
             let mut settings = state.settings.lock().unwrap_or_else(|err| err.into_inner());
             settings::write_settings_file(&state.settings_file, &next)?;
             settings::sync_codex_sqlite_override(&next);
+            settings::sync_antigravity_app_dir_override(&next);
             *settings = next;
             to_value(())
         }
@@ -1073,6 +1081,10 @@ fn enum_arg<T: DeserializeOwned>(args: &Value, name: &str) -> AppResult<T> {
 
 /// 各 provider 目录一次性收齐，新增 provider 时只需要改这一处。
 fn provider_dirs_arg(args: &Value) -> AppResult<crate::models::ProviderDirs> {
+    let antigravity_app_dir = opt_string_arg(args, "antigravityAppDir")?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(crate::antigravity_sessions::current_app_dir_override);
     Ok(crate::models::ProviderDirs {
         codex_dir: string_arg(args, "codexDir")?,
         claude_dir: opt_string_arg(args, "claudeDir")?,
@@ -1080,7 +1092,7 @@ fn provider_dirs_arg(args: &Value) -> AppResult<crate::models::ProviderDirs> {
         cursor_dir: opt_string_arg(args, "cursorDir")?,
         cursor_agent_dir: None,
         antigravity_dir: opt_string_arg(args, "antigravityDir")?,
-        antigravity_app_dir: None,
+        antigravity_app_dir,
     })
 }
 

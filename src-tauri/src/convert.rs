@@ -27,6 +27,7 @@ const TOOL_RESULT_TAG: &str = "tool_result";
 const NOTE_MAX_LEN: usize = 2_000;
 const TOOL_RESULT_MAX_LEN: usize = 4_000;
 const NATIVE_TOOL_RESULT_MAX_LEN: usize = 30_000;
+pub(crate) mod antigravity;
 pub(crate) mod cursor;
 
 const LEGACY_IMPORTED_MARKER: &str = "<EXTERNAL SESSION IMPORTED>";
@@ -188,6 +189,12 @@ pub fn convert_session_with_target(
                 roots.push(dirs.claude_path());
             }
         }
+        "antigravity" => {
+            // Antigravity 数据目录严格只读，不向其写入锁文件，仅锁定目标写入目录。
+            if target_provider.as_deref() == Some("claude") {
+                roots.push(dirs.claude_path());
+            }
+        }
         _ => {}
     }
     family::with_roots(lock, &roots, |_g| match source_provider.as_str() {
@@ -228,6 +235,41 @@ pub fn convert_session_with_target(
                 Some(other) => Err(AppError::Other(format!("Cursor 会话不支持转换到 {other}"))),
                 None => Err(AppError::Other(
                     "Cursor 会话可以转到 Claude 或 Codex，请指定目标".into(),
+                )),
+            }
+        }
+        "antigravity" => {
+            let parsed = antigravity::parse(
+                &dirs.antigravity_path(),
+                &dirs.antigravity_app_path(),
+                &rollout_path,
+            )?;
+            match target_provider.as_deref() {
+                Some("claude") => write_claude_session(
+                    &codex_dir,
+                    &claude_dir,
+                    "antigravity",
+                    &parsed.source_id.clone(),
+                    &antigravity::as_codex(&parsed),
+                    ClaudeImportMode::parse(conversion_mode.as_deref())?,
+                    parsed.warnings.clone(),
+                ),
+                Some("codex") => {
+                    let mut report = write_codex_session(
+                        &codex_dir,
+                        "antigravity",
+                        &parsed.source_id.clone(),
+                        &antigravity::as_claude(&parsed),
+                        CodexImportMode::parse(conversion_mode.as_deref())?,
+                    )?;
+                    report.warnings.extend(parsed.warnings);
+                    Ok(report)
+                }
+                Some(other) => Err(AppError::Other(format!(
+                    "Antigravity 会话不支持转换到 {other}"
+                ))),
+                None => Err(AppError::Other(
+                    "Antigravity 会话可以转到 Claude 或 Codex，请指定目标".into(),
                 )),
             }
         }
@@ -1587,6 +1629,23 @@ fn newest_jsonl_paths(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     paths.into_iter().map(|(_, path)| path).collect()
 }
 
+fn newest_codex_rollout_paths(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut paths = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| crate::rollout_io::discover_transcript(entry.path()))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.into_path()))
+        })
+        .collect::<Vec<_>>();
+    paths.sort_by(|left, right| right.0.cmp(&left.0));
+    paths.into_iter().map(|(_, path)| path).collect()
+}
+
 fn generated_origin_label(value: &str) -> bool {
     let value = value.to_ascii_lowercase();
     value.contains("cc-sessions")
@@ -1597,13 +1656,13 @@ fn generated_origin_label(value: &str) -> bool {
         || value.contains("imported")
 }
 
-/// 从目标 Codex 最近的 session_meta 读取客户端身份；没有样本时使用默认值。
+/// 从目标 Codex 最近的 session_meta 读取客户端身份；支持 `.jsonl` 与 `.jsonl.zst`，没有样本时使用默认值。
 fn detect_codex_identity(codex: &Path) -> CodexIdentity {
-    'files: for path in newest_jsonl_paths(&paths::sessions_dir(codex), 5) {
-        let Ok(file) = fs::File::open(path) else {
+    'files: for path in newest_codex_rollout_paths(&paths::sessions_dir(codex), 5) {
+        let Ok(reader) = crate::rollout_io::reader_exact(&path) else {
             continue;
         };
-        for line in BufReader::new(file).lines().take(20).flatten() {
+        for line in reader.lines().take(20).flatten() {
             let Ok(record) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -5510,5 +5569,36 @@ mod tests {
                 "Claude transcript leaked generated source marker: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn detect_codex_identity_reads_zstd_compressed_rollout() {
+        let root = std::env::temp_dir().join(format!(
+            "cc-sessions-zst-identity-{}-{}",
+            std::process::id(),
+            repair::new_session_id()
+        ));
+        let sessions = root.join("sessions").join("2026").join("12").join("15");
+        fs::create_dir_all(&sessions).unwrap();
+        let zst_path = sessions.join("rollout-2026-12-15T00-00-00-test.jsonl.zst");
+        let meta_line = serde_json::to_string(&json!({
+            "type": "session_meta",
+            "payload": {
+                "originator": "Codex Zstd Client",
+                "cli_version": "0.178.0",
+                "source": "cli"
+            }
+        }))
+        .unwrap()
+            + "\n";
+        let compressed = zstd::stream::encode_all(meta_line.as_bytes(), 3).unwrap();
+        fs::write(&zst_path, compressed).unwrap();
+
+        let identity = detect_codex_identity(&root);
+        assert_eq!(identity.originator, "Codex Zstd Client");
+        assert_eq!(identity.cli_version.as_deref(), Some("0.178.0"));
+        assert_eq!(identity.source, "cli");
+
+        fs::remove_dir_all(root).ok();
     }
 }
