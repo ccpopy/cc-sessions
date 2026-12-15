@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -2334,20 +2334,73 @@ pub(crate) fn decode_locator(value: &str) -> AppResult<SessionLocator> {
     }
     let path = Path::new(value.trim());
     if path.is_file() {
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            if let Some(locator) = locator_from_snapshot_path(path)? {
+                return Ok(locator);
+            }
+        }
         return locator_from_transcript_path(path);
     }
     Err(AppError::Path("Antigravity 会话定位符格式无效".into()))
 }
 
-fn open_readonly(path: &Path) -> AppResult<Connection> {
+fn locator_from_snapshot_path(path: &Path) -> AppResult<Option<SessionLocator>> {
+    let sessions_dir = match path.parent() {
+        Some(parent) if parent.file_name().and_then(|n| n.to_str()) == Some("sessions") => parent,
+        _ => return Ok(None),
+    };
+    let provider_dir = match sessions_dir.parent() {
+        Some(parent) if parent.file_name().and_then(|n| n.to_str()) == Some("antigravity") => {
+            parent
+        }
+        _ => return Ok(None),
+    };
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    if !is_safe_id(stem) {
+        return Ok(None);
+    }
+    let snapshot = crate::antigravity_transfer::read_snapshot(path, stem)?;
+    let logs = provider_dir
+        .join("assets")
+        .join(paths::sanitize_slug(&snapshot.session_id))
+        .join("brain")
+        .join(".system_generated")
+        .join("logs");
+    let full = logs.join("transcript_full.jsonl");
+    let compact = logs.join("transcript.jsonl");
+    let transcript = if full.is_file() {
+        full
+    } else if compact.is_file() {
+        compact
+    } else {
+        return Err(AppError::NotFound(format!(
+            "备份的 Antigravity 会话缺少对话日志: {}",
+            snapshot.session_id
+        )));
+    };
+    Ok(Some(SessionLocator {
+        store: snapshot.store,
+        root: provider_dir.to_string_lossy().into_owned(),
+        transcript: transcript.to_string_lossy().into_owned(),
+        session: snapshot.session_id,
+    }))
+}
+
+fn open_readonly(path: &Path) -> AppResult<crate::state_db::ReadOnlyConnection> {
     if !path.is_file() {
         return Err(AppError::NotFound(format!(
             "Antigravity 数据库不存在: {}",
             path.to_string_lossy()
         )));
     }
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let connection = crate::state_db::open_ro_probe_at(path)?;
+    connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     Ok(connection)
 }
 

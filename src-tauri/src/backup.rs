@@ -24,6 +24,7 @@ const PROVIDER_CODEX: &str = "codex";
 const PROVIDER_CLAUDE: &str = "claude";
 const PROVIDER_OPENCODE: &str = "opencode";
 const PROVIDER_CURSOR: &str = "cursor";
+const PROVIDER_ANTIGRAVITY: &str = "antigravity";
 const CODEX_THREAD_HISTORY_FILE: &str = "thread_history.ndjson";
 const CODEX_THREAD_HISTORY_TABLES: [&str; 4] = [
     "thread_turns",
@@ -477,6 +478,9 @@ pub fn create_backup_with_dirs(
             name,
             note,
         );
+    }
+    if provider_name == PROVIDER_ANTIGRAVITY {
+        return create_antigravity_backup(&dirs, PathBuf::from(backup_dir), targets, name, note);
     }
 
     let codex = PathBuf::from(&codex_dir);
@@ -1170,6 +1174,136 @@ fn create_cursor_backup(
     summarize_backup(&final_path)
 }
 
+fn antigravity_assets_relpath(id: &str) -> PathBuf {
+    PathBuf::from(PROVIDER_ANTIGRAVITY)
+        .join("assets")
+        .join(paths::sanitize_slug(id))
+}
+
+/// Antigravity 备份：每条会话保存完整元数据 JSON 快照 + 完整资产目录（对话库 WAL 合并快照、brain/、annotation、chapter_title）。
+fn create_antigravity_backup(
+    dirs: &ProviderDirs,
+    backup_root: PathBuf,
+    targets: Vec<BundleExportTarget>,
+    name: Option<String>,
+    note: Option<String>,
+) -> AppResult<BackupSummary> {
+    fs::create_dir_all(&backup_root)?;
+    let final_name = name
+        .map(|n| n.trim().to_string())
+        .unwrap_or_else(|| format!("backup-{}", chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S")));
+    validate_backup_name(&final_name)?;
+    let tmp = backup_root.join(format!(".{final_name}.partial"));
+    let final_path = backup_root.join(&final_name);
+    path_safety::validate_descendant(
+        &backup_root,
+        &tmp,
+        EntryKind::Directory,
+        true,
+        "备份临时目录",
+    )?;
+    path_safety::validate_descendant(
+        &backup_root,
+        &final_path,
+        EntryKind::Directory,
+        true,
+        "备份目标目录",
+    )?;
+    if final_path.exists() {
+        return Err(AppError::Other(format!("备份已存在: {final_name}")));
+    }
+    if tmp.exists() {
+        return Err(AppError::Other(format!(
+            "存在未完成的临时备份目录，请先检查或移除: {}",
+            tmp.to_string_lossy()
+        )));
+    }
+
+    let app_dir = crate::antigravity_sessions::resolve_app_dir(
+        dirs.antigravity_app_dir.as_deref().unwrap_or(""),
+    );
+    let sessions = crate::antigravity_sessions::list_sessions(&dirs.antigravity_path(), &app_dir)?
+        .into_iter()
+        .map(|session| (session.id.clone(), session))
+        .collect::<HashMap<_, _>>();
+    let mut manifest = Manifest {
+        version: 5,
+        provider: Some(PROVIDER_ANTIGRAVITY.to_string()),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        codex_dir: String::new(),
+        claude_dir: None,
+        opencode_dir: None,
+        note,
+        artifacts: Vec::new(),
+        sessions: Vec::new(),
+    };
+    let build_result = (|| -> AppResult<()> {
+        for target in targets {
+            let summary = sessions.get(&target.id).ok_or_else(|| {
+                AppError::NotFound(format!("Antigravity 会话不存在: {}", target.id))
+            })?;
+            let relative = snapshot_relpath(PROVIDER_ANTIGRAVITY, &target.id);
+            let assets_rel = antigravity_assets_relpath(&target.id);
+            let snapshot_dest = tmp.join(&relative);
+            let assets_dest = tmp.join(&assets_rel);
+            let locator = target
+                .rollout_path
+                .as_deref()
+                .unwrap_or(&summary.rollout_path);
+            let snapshot = crate::antigravity_transfer::export_session_assets(
+                dirs,
+                &target.id,
+                Some(locator),
+                &snapshot_dest,
+                &assets_dest,
+            )?;
+            let sha = sha256_file(&snapshot_dest)?;
+            let snapshot_bytes = fs::metadata(&snapshot_dest)?.len();
+            let sidecar_files = collect_manifest_artifacts(&assets_dest)?;
+            let assets_bytes: u64 = sidecar_files.iter().map(|item| item.bytes).sum();
+            manifest.sessions.push(ManifestSession {
+                provider: Some(PROVIDER_ANTIGRAVITY.to_string()),
+                id: target.id,
+                rollout_relpath: relative.to_string_lossy().replace('\\', "/"),
+                history_base_rollouts: Vec::new(),
+                source_relpath: None,
+                sidecar_relpath: Some(assets_rel.to_string_lossy().replace('\\', "/")),
+                sidecar_files,
+                companions_relpath: None,
+                companion_files: Vec::new(),
+                tasks_relpath: None,
+                task_files: Vec::new(),
+                title: summary.title.clone(),
+                cwd: if !summary.cwd.is_empty() {
+                    summary.cwd.clone()
+                } else {
+                    snapshot.source_cwd
+                },
+                created_at: summary.created_at,
+                updated_at: summary.updated_at.max(snapshot.source_updated_at),
+                tokens_used: summary.tokens_used,
+                model: summary.model.clone(),
+                bytes_rollout: snapshot_bytes.saturating_add(assets_bytes),
+                logs_count: 0,
+                history_rows: 0,
+                sha256_rollout: sha,
+            });
+        }
+        fs::write(
+            tmp.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = build_result {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, &final_path)?;
+    summarize_backup(&final_path)
+}
+
 fn normalize_backup_targets(
     ids: &[String],
     targets: Option<Vec<BundleExportTarget>>,
@@ -1837,6 +1971,10 @@ fn validate_cursor_snapshot_relpath(raw: &str, id: &str) -> AppResult<PathBuf> {
     validate_snapshot_relpath(PROVIDER_CURSOR, raw, id)
 }
 
+fn validate_antigravity_snapshot_relpath(raw: &str, id: &str) -> AppResult<PathBuf> {
+    validate_snapshot_relpath(PROVIDER_ANTIGRAVITY, raw, id)
+}
+
 /// 以会话快照 JSON 形式落盘的 provider 共用同一套路径约束。
 fn validate_snapshot_relpath(provider: &str, raw: &str, id: &str) -> AppResult<PathBuf> {
     let relative = paths::checked_relative_path(raw)?;
@@ -1891,7 +2029,7 @@ fn validate_manifest_paths(manifest: &Manifest) -> AppResult<()> {
         });
         let expected = match provider {
             PROVIDER_CLAUDE => ["history.jsonl"].into_iter().collect::<HashSet<_>>(),
-            PROVIDER_OPENCODE | PROVIDER_CURSOR => HashSet::new(),
+            PROVIDER_OPENCODE | PROVIDER_CURSOR | PROVIDER_ANTIGRAVITY => HashSet::new(),
             _ if manifest.version >= 6 => [
                 "history.jsonl",
                 "logs.ndjson",
@@ -2067,6 +2205,28 @@ fn validate_manifest_paths(manifest: &Manifest) -> AppResult<()> {
                     )));
                 }
             }
+            PROVIDER_ANTIGRAVITY => {
+                validate_antigravity_snapshot_relpath(&session.rollout_relpath, &session.id)?;
+                if !session.history_base_rollouts.is_empty()
+                    || session.source_relpath.is_some()
+                    || session.companions_relpath.is_some()
+                    || session.tasks_relpath.is_some()
+                {
+                    return Err(AppError::Path(format!(
+                        "antigravity 备份不应声明 Codex/Claude 专用附属字段: {}",
+                        session.id
+                    )));
+                }
+                if let Some(sidecar) = session.sidecar_relpath.as_deref() {
+                    let sidecar = paths::checked_relative_path(sidecar)?;
+                    if sidecar != antigravity_assets_relpath(&session.id) {
+                        return Err(AppError::Path(format!(
+                            "antigravity 资产目录与会话 ID 不对应: {}",
+                            session.id
+                        )));
+                    }
+                }
+            }
             other => {
                 return Err(AppError::Other(format!("备份包含未知 provider: {other}")));
             }
@@ -2081,6 +2241,9 @@ fn verify_rollout_identity(source: &Path, expected_id: &str, provider: &str) -> 
     }
     if provider == PROVIDER_CURSOR {
         return crate::cursor_transfer::verify_snapshot_file(source, expected_id);
+    }
+    if provider == PROVIDER_ANTIGRAVITY {
+        return crate::antigravity_transfer::verify_snapshot_file(source, expected_id);
     }
     if provider == PROVIDER_CODEX {
         let brief = crate::repair::read_rollout_brief(source.parent().unwrap_or(source), source)?
@@ -2298,7 +2461,12 @@ fn validate_backup_payload_sessions(
         }
         if let Some(sidecar) = session.sidecar_relpath.as_deref() {
             let sidecar = backup.join(paths::checked_relative_path(sidecar)?);
-            path_safety::validate_tree(backup, &sidecar, "Claude 备份 sidecar")?;
+            let sidecar_label = if provider == PROVIDER_ANTIGRAVITY {
+                "Antigravity"
+            } else {
+                "Claude"
+            };
+            path_safety::validate_tree(backup, &sidecar, &format!("{sidecar_label} 备份 sidecar"))?;
             if manifest.version >= 3 {
                 let actual = collect_manifest_artifacts(&sidecar)?;
                 if actual.len() != session.sidecar_files.len()
@@ -2312,7 +2480,7 @@ fn validate_backup_payload_sessions(
                         })
                 {
                     return Err(AppError::Other(format!(
-                        "Claude sidecar 文件清单或 sha256 校验失败: {}",
+                        "{sidecar_label} sidecar 文件清单或 sha256 校验失败: {}",
                         session.id
                     )));
                 }
@@ -2681,6 +2849,7 @@ fn restore_session_with_dirs_scoped(
         PROVIDER_CLAUDE => restore_one_claude(&backup, &claude, target, overwrite),
         PROVIDER_OPENCODE => restore_one_opencode(&backup, &opencode, target, overwrite),
         PROVIDER_CURSOR => restore_one_cursor(&backup, &cursor, target, overwrite),
+        PROVIDER_ANTIGRAVITY => restore_one_antigravity(&backup, &dirs, target, overwrite),
         _ => restore_one(&backup, &codex, target, overwrite),
     };
     match lock {
@@ -2820,6 +2989,7 @@ fn restore_selected_with_dirs_scoped(
             PROVIDER_CLAUDE => restore_one_claude(&backup, &claude, s, overwrite),
             PROVIDER_OPENCODE => restore_one_opencode(&backup, &opencode, s, overwrite),
             PROVIDER_CURSOR => restore_one_cursor(&backup, &cursor, s, overwrite),
+            PROVIDER_ANTIGRAVITY => restore_one_antigravity(&backup, &dirs, s, overwrite),
             _ => restore_one(&backup, &codex, s, overwrite),
         };
         let result = match lock {
@@ -3145,6 +3315,55 @@ fn restore_one_cursor(
     }
     result.rollout_copied = true;
     result.threads_inserted = true;
+    result.ok = true;
+    Ok(result)
+}
+
+fn restore_one_antigravity(
+    backup: &Path,
+    dirs: &ProviderDirs,
+    target: &ManifestSession,
+    overwrite: bool,
+) -> AppResult<RestoreResult> {
+    let mut result = RestoreResult {
+        desktop_restart_required: false,
+        id: target.id.clone(),
+        ok: false,
+        threads_inserted: false,
+        logs_inserted: 0,
+        history_appended: 0,
+        rollout_copied: false,
+        conflict: false,
+        error: None,
+    };
+    let relative = validate_antigravity_snapshot_relpath(&target.rollout_relpath, &target.id)?;
+    let source = backup.join(relative);
+    verify_restore_source(backup, &source, target, PROVIDER_ANTIGRAVITY)?;
+    let snapshot = crate::antigravity_transfer::read_snapshot(&source, &target.id)?;
+    let assets_dir = target
+        .sidecar_relpath
+        .as_deref()
+        .map(paths::checked_relative_path)
+        .transpose()?
+        .map(|rel| backup.join(rel));
+    if let Some(dir) = assets_dir.as_deref() {
+        crate::antigravity_transfer::validate_assets_tree(backup, dir)?;
+    }
+    let written = crate::antigravity_transfer::import_session_assets(
+        dirs,
+        &snapshot,
+        assets_dir.as_deref(),
+        overwrite,
+        &HashMap::new(),
+    )?;
+    if !written {
+        result.conflict = true;
+        result.error = Some("目标目录已存在同 ID Antigravity 会话".into());
+        return Ok(result);
+    }
+    result.desktop_restart_required = snapshot.store == "app";
+    result.rollout_copied = true;
+    result.threads_inserted = snapshot.summary_row.is_some();
     result.ok = true;
     Ok(result)
 }
@@ -6728,6 +6947,112 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(offset, rollout_body.len() as i64);
+
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_backup_verify_preview_and_restore_roundtrip() -> AppResult<()> {
+        let root =
+            std::env::temp_dir().join(format!("cc-sessions-ag-backup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_cli = root.join("src-cli");
+        let src_app = root.join("src-app");
+        let dst_cli = root.join("dst-cli");
+        let dst_app = root.join("dst-app");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(src_app.join("conversations")).unwrap();
+        fs::create_dir_all(src_app.join("brain")).unwrap();
+        fs::create_dir_all(&src_cli).unwrap();
+        fs::create_dir_all(&dst_cli).unwrap();
+        fs::create_dir_all(&dst_app).unwrap();
+
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        fs::create_dir_all(
+            src_app
+                .join("brain")
+                .join(id)
+                .join(".system_generated")
+                .join("logs"),
+        )
+        .unwrap();
+        fs::write(
+            src_app.join("brain").join(id).join(".system_generated").join("logs").join("transcript_full.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-12T00:00:00Z\",\"content\":\"hello ag backup\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-12T00:00:01Z\",\"model\":\"gemini-4\",\"content\":\"ok\",\"input_tokens\":10,\"output_tokens\":5}\n",
+        )?;
+        let conv_conn =
+            rusqlite::Connection::open(src_app.join("conversations").join(format!("{id}.db")))?;
+        conv_conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB); INSERT INTO steps VALUES (0, X'0102');")?;
+        drop(conv_conn);
+        let sconn = rusqlite::Connection::open(src_app.join("conversation_summaries.db"))?;
+        sconn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, source TEXT, app_data_dir TEXT);
+             INSERT INTO conversation_summaries VALUES ('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'AG Backup Title', 'hello ag backup', 2, '2026-12-12 00:00:01+00:00', '[\"file:///f%3A/demo\"]', 'CORTEX_TRAJECTORY_SOURCE_APP', 'antigravity');"
+        )?;
+        drop(sconn);
+
+        let src_dirs = ProviderDirs {
+            antigravity_dir: Some(src_cli.to_string_lossy().into_owned()),
+            antigravity_app_dir: Some(src_app.to_string_lossy().into_owned()),
+            ..ProviderDirs::default()
+        };
+        let summary = create_backup_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            src_dirs,
+            backup_root.to_string_lossy().into_owned(),
+            vec![id.to_string()],
+            None,
+            Some("ag-test-backup".to_string()),
+            Some("note".to_string()),
+        )?;
+        assert_eq!(summary.provider.as_deref(), Some(PROVIDER_ANTIGRAVITY));
+        assert_eq!(summary.sessions_count, 1);
+
+        let verify = verify_backup(
+            backup_root.to_string_lossy().into_owned(),
+            summary.path.clone(),
+        )?;
+        assert!(verify.all_ok);
+        assert!(verify.items[0].ok);
+
+        // Preview directly from snapshot JSON in backup
+        let detail = open_backup(
+            backup_root.to_string_lossy().into_owned(),
+            summary.path.clone(),
+        )?;
+        let snap_abs =
+            PathBuf::from(&summary.path).join(&detail.manifest.sessions[0].rollout_relpath);
+        let events =
+            crate::antigravity_sessions::preview_range(&snap_abs.to_string_lossy(), 0, 10)?;
+        assert_eq!(events.len(), 2);
+
+        let dst_dirs = ProviderDirs {
+            antigravity_dir: Some(dst_cli.to_string_lossy().into_owned()),
+            antigravity_app_dir: Some(dst_app.to_string_lossy().into_owned()),
+            ..ProviderDirs::default()
+        };
+        let res = restore_session_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            backup_root.to_string_lossy().into_owned(),
+            summary.path.clone(),
+            dst_dirs.clone(),
+            id.to_string(),
+            None,
+            false,
+        )?;
+        assert!(res.ok);
+        assert!(res.desktop_restart_required);
+        let conflict = restore_session_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            backup_root.to_string_lossy().into_owned(),
+            summary.path,
+            dst_dirs,
+            id.to_string(),
+            None,
+            false,
+        )?;
+        assert!(conflict.conflict);
 
         fs::remove_dir_all(root).ok();
         Ok(())

@@ -588,7 +588,7 @@ fn session_action_menu(
     }
 }
 
-/// Antigravity 仅支持只读查看、元信息、Markdown 导出、单向转换与 CLI 主会话续聊命令展示。
+/// Antigravity 原生库保持不直接修改内容，提供查看、导出 Markdown、单向转换、备份/导出 Bundle 与 CLI 主会话续聊。
 fn readonly_session_action_menu(
     ctx: &MenuContext,
     provider: &str,
@@ -609,7 +609,7 @@ fn readonly_session_action_menu(
     };
     loop {
         print_header(
-            &format!("{} 会话操作（只读）", provider_label(provider)),
+            &format!("{} 会话操作", provider_label(provider)),
             &[
                 ("ID", session.id.as_str()),
                 ("来源", source_label),
@@ -623,11 +623,13 @@ fn readonly_session_action_menu(
         println!("2. 查看元信息");
         println!("3. 导出 Markdown");
         println!("4. 转换为 Claude / Codex 会话{conversion_suffix}");
+        println!("5. 创建备份");
+        println!("6. 导出 Bundle");
         if !session.resume_command.trim().is_empty() {
-            println!("5. 显示 resume 命令");
+            println!("7. 显示 resume 命令");
         }
-        println!("6. 返回上一层");
-        println!("7. 返回主菜单");
+        println!("8. 返回上一层");
+        println!("9. 返回主菜单");
         println!("0. 退出");
 
         match prompt("请选择: ")?.as_str() {
@@ -635,11 +637,13 @@ fn readonly_session_action_menu(
             "2" => show_session_meta(provider, &session)?,
             "3" => export_markdown_for_session(provider, &session)?,
             "4" => convert_antigravity_session(ctx, &session)?,
-            "5" if !session.resume_command.trim().is_empty() => {
+            "5" => create_backup_for_session(ctx, provider, &session)?,
+            "6" => export_bundle_for_session(ctx, provider, &session)?,
+            "7" if !session.resume_command.trim().is_empty() => {
                 show_resume_command(provider, &session)?
             }
-            "6" => return Ok(SessionActionResult::Back),
-            "7" => return Ok(SessionActionResult::Main),
+            "8" => return Ok(SessionActionResult::Back),
+            "9" => return Ok(SessionActionResult::Main),
             "0" => return Ok(SessionActionResult::Exit),
             _ => {
                 println!("无效选择。");
@@ -1563,10 +1567,14 @@ fn choose_concrete_provider() -> MenuResult<String> {
     println!("1. Codex");
     println!("2. Claude");
     println!("3. OpenCode");
+    println!("4. Cursor");
+    println!("5. Antigravity");
     match prompt("请选择 provider: ")?.as_str() {
         "1" => Ok("codex".to_string()),
         "2" => Ok("claude".to_string()),
         "3" => Ok("opencode".to_string()),
+        "4" => Ok("cursor".to_string()),
+        "5" => Ok("antigravity".to_string()),
         _ => Err("无效 provider。".to_string()),
     }
 }
@@ -1768,7 +1776,7 @@ fn bundle_export_all(ctx: &MenuContext) -> MenuResult<()> {
     let out_dir = prompt_required("导出目录: ")?;
     let active_only = if provider == "claude" {
         false
-    } else if provider == "opencode" {
+    } else if provider == "opencode" || provider == "cursor" || provider == "antigravity" {
         confirm_default_no("是否只导出未归档会话？")?
     } else {
         confirm_default_no("是否只导出 active 会话？")?

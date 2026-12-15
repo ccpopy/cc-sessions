@@ -38,10 +38,17 @@ export default function BackupsRoute({ provider = "codex" }: { provider?: Sessio
         claude_dir: settings.claude_dir,
         opencode_dir: settings.opencode_dir,
         cursor_dir: settings.cursor_dir,
+        antigravity_dir: settings.antigravity_dir,
+        antigravity_app_dir: settings.antigravity_app_dir || undefined,
         overwrite: false,
       });
       if (r.some((item) => item.ok && item.desktop_restart_required)) {
-        toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+        const effectiveProvider = backup.provider ?? provider;
+        toast.info(
+          effectiveProvider === "antigravity"
+            ? "重启 Antigravity 后刷新会话列表"
+            : "重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步",
+        );
       }
       const ok = r.filter((x) => x.ok).length;
       const conflict = r.filter((x) => x.conflict).length;

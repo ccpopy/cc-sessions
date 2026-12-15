@@ -146,6 +146,8 @@ export type AppUpdateInfo = {
   install_dir: string | null;
   asset_name: string | null;
   message: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
 };
 
 export type UpdateCheckResult =
@@ -1057,9 +1059,22 @@ export const api = {
     if (!response.ok) {
       throw new Error(`GitHub 返回 ${response.status}`);
     }
-    const payload = (await response.json()) as { tag_name?: unknown; html_url?: unknown };
+    const payload = (await response.json()) as {
+      tag_name?: unknown;
+      html_url?: unknown;
+      body?: unknown;
+      published_at?: unknown;
+    };
     const latestTag = typeof payload.tag_name === "string" ? payload.tag_name : "";
     const htmlUrl = typeof payload.html_url === "string" ? payload.html_url : "";
+    const releaseNotes =
+      typeof payload.body === "string" && payload.body.trim().length > 0
+        ? payload.body.trim()
+        : null;
+    const publishedAt =
+      typeof payload.published_at === "string" && payload.published_at.trim().length > 0
+        ? payload.published_at.trim()
+        : null;
     if (!latestTag || !htmlUrl) {
       throw new Error("GitHub Release 响应缺少 tag_name 或 html_url");
     }
@@ -1077,6 +1092,8 @@ export const api = {
       message: available
         ? "CLI WebUI 无法自动替换桌面程序，请打开下载页面手动更新。"
         : null,
+      release_notes: releaseNotes,
+      published_at: publishedAt,
     };
   },
   installAppUpdate: async (network?: UpdateNetworkSettings) => {
@@ -1381,6 +1398,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     backup_dir: string;
     ids: string[];
     targets?: BundleExportTarget[];
@@ -1393,6 +1412,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       backupDir: p.backup_dir,
       ids: p.ids,
       targets: p.targets,
@@ -1411,6 +1432,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     id: string;
     backup_rollout_relpath?: string;
     overwrite: boolean;
@@ -1423,6 +1446,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       id: p.id,
       backupRolloutRelpath: p.backup_rollout_relpath,
       overwrite: p.overwrite,
@@ -1435,6 +1460,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     targets?: BackupRestoreTarget[];
     overwrite: boolean;
   }) =>
@@ -1446,6 +1473,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       targets: p.targets,
       overwrite: p.overwrite,
     }),
@@ -1845,6 +1874,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     out_dir: string;
     ids: string[];
     targets?: BundleExportTarget[];
@@ -1857,6 +1888,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       outDir: p.out_dir,
       ids: p.ids,
       targets: p.targets,
@@ -1869,6 +1902,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     out_dir: string;
     machine_label?: string;
     export_group?: string;
@@ -1882,6 +1917,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       outDir: p.out_dir,
       machineLabel: p.machine_label,
       exportGroup: p.export_group,
@@ -1900,6 +1937,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     mode: ImportMode;
     make_visible: boolean;
     strict: boolean;
@@ -1913,6 +1952,8 @@ export const api = {
       claudeDir: p.claude_dir,
       opencodeDir: p.opencode_dir,
       cursorDir: p.cursor_dir,
+      ...(p.antigravity_dir !== undefined ? { antigravityDir: p.antigravity_dir } : {}),
+      ...(p.antigravity_app_dir !== undefined ? { antigravityAppDir: p.antigravity_app_dir } : {}),
       mode: p.mode,
       makeVisible: p.make_visible,
       strict: p.strict,

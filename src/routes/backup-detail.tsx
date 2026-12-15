@@ -331,22 +331,24 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                         <Eye className="h-3.5 w-3.5" />
                         预览
                       </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="gap-1.5"
-                        onClick={async () => {
-                          try {
-                            const text = await api.copyResumeCommand(itemProvider, s.id, s.cwd);
-                            toast.success("已复制：" + text);
-                          } catch (e: any) {
-                            toast.error("复制失败：" + String(e?.message ?? e));
-                          }
-                        }}
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                        复制续聊
-                      </Button>
+                      {sess.resume_command && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="gap-1.5"
+                          onClick={async () => {
+                            try {
+                              const text = await api.copyResumeCommand(itemProvider, s.id, s.cwd);
+                              toast.success("已复制：" + text);
+                            } catch (e: any) {
+                              toast.error("复制失败：" + String(e?.message ?? e));
+                            }
+                          }}
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          复制续聊
+                        </Button>
+                      )}
                       <Button
                         variant="outline"
                         size="sm"
@@ -406,6 +408,9 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                   会话 <code className="font-mono">{restoreTarget?.id.slice(0, 8)}</code>
                   —— <span className="break-all">{restoreTarget?.title || "(无标题)"}</span>
                 </div>
+                {(detail?.manifest.provider ?? provider) === "antigravity" && (
+                  <p>请先关闭对应的 Antigravity 客户端，会话将按来源还原到 CLI 或桌面端目录。</p>
+                )}
                 <div>若目标已存在，如何处理：</div>
                 <RadioGroup value={overwrite} onValueChange={(v) => setOverwrite(v as "skip" | "overwrite")} className="gap-1.5">
                   <div className="flex items-center gap-2">
@@ -447,6 +452,8 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                     claude_dir: settings.claude_dir,
                     opencode_dir: settings.opencode_dir,
                     cursor_dir: settings.cursor_dir,
+                    antigravity_dir: settings.antigravity_dir,
+                    antigravity_app_dir: settings.antigravity_app_dir || undefined,
                     id: restoreTarget.id,
                     backup_rollout_relpath: restoreTarget.rollout_relpath,
                     overwrite: overwrite === "overwrite",
@@ -458,7 +465,11 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                   if (r.ok) {
                     toast.success("已还原");
                     if (r.desktop_restart_required) {
-                      toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+                      toast.info(
+                        itemProvider === "antigravity"
+                          ? "重启 Antigravity 后刷新会话列表"
+                          : "重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步",
+                      );
                     }
                     setRestoreTarget(null);
                     setOverwrite("skip");
@@ -506,6 +517,9 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
             <DialogDescription asChild>
               <div className="space-y-3 text-sm text-muted-foreground">
                 <p>只会还原当前勾选的会话，未勾选条目不会被还原或修改。</p>
+                {(detail?.manifest.provider ?? provider) === "antigravity" && (
+                  <p>请先关闭对应的 Antigravity 客户端，会话将按来源还原到 CLI 或桌面端目录。</p>
+                )}
                 <div>若目标已存在，如何处理：</div>
                 <RadioGroup
                   value={overwrite}
@@ -550,6 +564,8 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                     claude_dir: settings.claude_dir,
                     opencode_dir: settings.opencode_dir,
                     cursor_dir: settings.cursor_dir,
+                    antigravity_dir: settings.antigravity_dir,
+                    antigravity_app_dir: settings.antigravity_app_dir || undefined,
                     targets: selectedItems.map((item) => ({
                       id: item.id,
                       backup_rollout_relpath: item.rollout_relpath,
@@ -557,7 +573,12 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
                     overwrite: overwrite === "overwrite",
                   });
                   if (results.some((item) => item.ok && item.desktop_restart_required)) {
-                    toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+                    const effectiveProvider = detail?.manifest.provider ?? provider;
+                    toast.info(
+                      effectiveProvider === "antigravity"
+                        ? "重启 Antigravity 后刷新会话列表"
+                        : "重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步",
+                    );
                   }
                   const succeeded = results.filter((result) => result.ok).length;
                   const conflicts = results.filter((result) => result.conflict).length;
@@ -595,7 +616,7 @@ export default function BackupDetailRoute({ provider = "codex" }: { provider?: S
   );
 }
 
-function toSessionSummary(m: ManifestSession, backupPath: string, provider: SessionProvider): SessionSummary {
+export function toSessionSummary(m: ManifestSession, backupPath: string, provider: SessionProvider): SessionSummary {
   return {
     provider,
     id: m.id,

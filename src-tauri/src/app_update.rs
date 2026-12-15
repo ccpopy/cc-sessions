@@ -26,12 +26,18 @@ pub struct AppUpdateInfo {
     pub install_dir: Option<String>,
     pub asset_name: Option<String>,
     pub message: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubRelease {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -234,6 +240,19 @@ fn build_update_info(
         None
     };
 
+    let release_notes = release
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let published_at = release
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+
     Ok(AppUpdateInfo {
         current_version,
         latest_version,
@@ -244,6 +263,8 @@ fn build_update_info(
         install_dir: Some(context.install_dir.to_string_lossy().into_owned()),
         asset_name: asset.map(|asset| asset.name.clone()),
         message,
+        release_notes,
+        published_at,
     })
 }
 
@@ -260,6 +281,7 @@ fn configured_update_network(
 fn update_client(network: &UpdateNetworkSettings, timeout: Duration) -> AppResult<reqwest::Client> {
     crate::settings::validate_update_network(network)?;
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .user_agent(format!("cc-sessions/{}", env!("CARGO_PKG_VERSION")))
         .timeout(timeout);
     if !network.proxy_url.trim().is_empty() {
@@ -650,5 +672,39 @@ mod tests {
                 .map(|asset| asset.name.as_str()),
             Some("CC.Sessions_0.5.0_x64_en-US.msi")
         );
+    }
+
+    #[test]
+    fn build_update_info_includes_trimmed_release_notes_and_published_at() {
+        let context = InstallContext {
+            mode: InstallMode::Portable,
+            current_exe: PathBuf::from("cc-session-manager.exe"),
+            install_dir: PathBuf::from("."),
+        };
+        let with_notes = GithubRelease {
+            tag_name: "v99.0.0".into(),
+            html_url: "https://github.com/ccpopy/cc-sessions/releases/tag/v99.0.0".into(),
+            body: Some("  ## 更新内容\n- 修复问题\n  ".into()),
+            published_at: Some(" 2026-12-15T06:00:00Z ".into()),
+            assets: vec![asset("cc-session-manager-portable-v99.0.0-windows.exe")],
+        };
+        let info = build_update_info(&with_notes, &context).unwrap();
+        assert_eq!(
+            info.release_notes.as_deref(),
+            Some("## 更新内容\n- 修复问题")
+        );
+        assert_eq!(info.published_at.as_deref(), Some("2026-12-15T06:00:00Z"));
+        assert!(info.available);
+
+        let blank_notes = GithubRelease {
+            tag_name: "v99.0.0".into(),
+            html_url: "https://github.com/ccpopy/cc-sessions/releases/tag/v99.0.0".into(),
+            body: Some("   \n\t  ".into()),
+            published_at: Some("   ".into()),
+            assets: vec![],
+        };
+        let blank_info = build_update_info(&blank_notes, &context).unwrap();
+        assert_eq!(blank_info.release_notes, None);
+        assert_eq!(blank_info.published_at, None);
     }
 }

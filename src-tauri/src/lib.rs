@@ -1,4 +1,5 @@
 pub mod antigravity_sessions;
+pub mod antigravity_transfer;
 #[cfg(feature = "desktop")]
 pub mod app_update;
 pub mod archive_ledger;

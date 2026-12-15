@@ -78,6 +78,8 @@ export default function TransferRoute({ provider = "codex" }: { provider?: Sessi
   const claudeDir = settings?.claude_dir ?? "";
   const opencodeDir = settings?.opencode_dir ?? "";
   const cursorDir = settings?.cursor_dir ?? "";
+  const antigravityDir = settings?.antigravity_dir ?? "";
+  const antigravityAppDir = settings?.antigravity_app_dir ?? "";
   const providerName = providerLabel(provider);
   const providerDir =
     provider === "codex"
@@ -86,7 +88,9 @@ export default function TransferRoute({ provider = "codex" }: { provider?: Sessi
         ? claudeDir
         : provider === "cursor"
           ? cursorDir
-          : opencodeDir;
+          : provider === "antigravity"
+            ? antigravityDir || antigravityAppDir
+            : opencodeDir;
 
   return (
     <>
@@ -115,6 +119,8 @@ export default function TransferRoute({ provider = "codex" }: { provider?: Sessi
                   claudeDir={claudeDir}
                   opencodeDir={opencodeDir}
                   cursorDir={cursorDir}
+                  antigravityDir={antigravityDir}
+                  antigravityAppDir={antigravityAppDir}
                 />
               </TabsContent>
               <TabsContent value="import">
@@ -124,6 +130,8 @@ export default function TransferRoute({ provider = "codex" }: { provider?: Sessi
                   claudeDir={claudeDir}
                   opencodeDir={opencodeDir}
                   cursorDir={cursorDir}
+                  antigravityDir={antigravityDir}
+                  antigravityAppDir={antigravityAppDir}
                 />
               </TabsContent>
             </Tabs>
@@ -142,12 +150,16 @@ function ExportPanel({
   claudeDir,
   opencodeDir,
   cursorDir,
+  antigravityDir,
+  antigravityAppDir,
 }: {
   provider: SessionProvider;
   codexDir: string;
   claudeDir: string;
   opencodeDir: string;
   cursorDir: string;
+  antigravityDir: string;
+  antigravityAppDir: string;
 }) {
   const { sessions, loading: loadingSessions } = useSessions(provider, "");
   const [outDir, setOutDir] = useState("");
@@ -316,6 +328,8 @@ function ExportPanel({
       claude_dir: claudeDir,
       opencode_dir: opencodeDir,
       cursor_dir: cursorDir,
+      antigravity_dir: antigravityDir,
+      antigravity_app_dir: antigravityAppDir || undefined,
       out_dir: outDir,
       ids: selected.map((session) => session.id),
       targets: selected.map((session) => ({
@@ -355,6 +369,8 @@ function ExportPanel({
         claude_dir: claudeDir,
         opencode_dir: opencodeDir,
         cursor_dir: cursorDir,
+        antigravity_dir: antigravityDir,
+        antigravity_app_dir: antigravityAppDir || undefined,
         out_dir: outDir,
         machine_label: machineLabel || undefined,
         export_group: exportGroup || undefined,
@@ -769,12 +785,16 @@ function ImportPanel({
   claudeDir,
   opencodeDir,
   cursorDir,
+  antigravityDir,
+  antigravityAppDir,
 }: {
   provider: SessionProvider;
   codexDir: string;
   claudeDir: string;
   opencodeDir: string;
   cursorDir: string;
+  antigravityDir: string;
+  antigravityAppDir: string;
 }) {
   const [srcDir, setSrcDir] = useState("");
   const [items, setItems] = useState<BundleListItem[]>([]);
@@ -1001,6 +1021,8 @@ function ImportPanel({
         claude_dir: claudeDir,
         opencode_dir: opencodeDir,
         cursor_dir: cursorDir,
+        antigravity_dir: antigravityDir,
+        antigravity_app_dir: antigravityAppDir || undefined,
         mode,
         make_visible: providerAtStart === "codex" ? makeVisible : false,
         strict,
@@ -1008,7 +1030,11 @@ function ImportPanel({
         bundle_dirs: selectedDirsAtRun,
       });
       if (r.some((item) => item.ok && item.desktop_restart_required)) {
-        toast.info("重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步");
+        toast.info(
+          providerAtStart === "antigravity"
+            ? "重启 Antigravity 后刷新会话列表"
+            : "重启 Codex App 后刷新列表；Codex App 侧栏项目分组未同步",
+        );
       }
       const ok = r.filter((x) => x.ok).length;
       const skipped = r.filter((x) => x.skipped_reason).length;
@@ -1137,6 +1163,9 @@ function ImportPanel({
           )}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
+              {provider === "antigravity" && (
+                <p className="text-xs text-muted-foreground">导入前请关闭对应的 Antigravity 客户端，会话将按来源写入 CLI 或桌面端目录。</p>
+              )}
               <Label className="text-xs">冲突策略</Label>
               <RadioGroup
                 value={mode}
@@ -1388,7 +1417,11 @@ function ImportPanel({
         <p>
           将处理 <b>{selectedCount}</b> 条 {providerLabel(provider)} 会话
           {selectedCount !== items.length ? `（已选 ${selectedCount}/${items.length}）` : ""}，目标目录：
-          <code>{provider === "codex" ? codexDir : provider === "claude" ? claudeDir : provider === "cursor" ? cursorDir : opencodeDir}</code>。
+          {provider === "antigravity" ? (
+            <>CLI：<code>{antigravityDir || "~/.gemini/antigravity-cli"}</code>；桌面端：<code>{antigravityAppDir || "~/.gemini/antigravity"}</code></>
+          ) : (
+            <code>{provider === "codex" ? codexDir : provider === "claude" ? claudeDir : provider === "cursor" ? cursorDir : opencodeDir}</code>
+          )}。
         </p>
         <p>同 ID 的本地会话会被导入数据直接替换。</p>
         <p className="text-destructive">覆盖前不会自动创建备份，请确认重要会话已有可用备份。</p>

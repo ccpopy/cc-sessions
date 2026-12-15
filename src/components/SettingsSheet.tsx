@@ -2,8 +2,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  Download,
-  ExternalLink,
   FolderOpen,
   Loader2,
   RefreshCw,
@@ -21,6 +19,7 @@ import {
 } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { DangerDialog } from "@/components/DangerDialog";
+import { UpdateDialog } from "@/components/UpdateDialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
@@ -45,6 +44,8 @@ type Props = {
   onOpenChange?: (open: boolean) => void;
 };
 
+type UpdateNetworkMode = "mirror" | "proxy" | "direct";
+
 const DEFAULT_DOWNLOAD_MIRROR = "https://ghproxy.net/";
 
 export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: Props) {
@@ -66,6 +67,7 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
   const [antigravity, setAntigravity] = useState("");
   const [antigravityApp, setAntigravityApp] = useState("");
   const [backup, setBackup] = useState("");
+  const [updateNetworkMode, setUpdateNetworkMode] = useState<UpdateNetworkMode>("mirror");
   const [updateProxy, setUpdateProxy] = useState("");
   const [updateMirror, setUpdateMirror] = useState(DEFAULT_DOWNLOAD_MIRROR);
   const [codexValidation, setCodexValidation] = useState<DirValidation | null>(null);
@@ -76,11 +78,30 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
   const [antigravityValidation, setAntigravityValidation] = useState<DirValidation | null>(null);
   const [antigravityAppValidation, setAntigravityAppValidation] = useState<DirValidation | null>(null);
   const [updateState, setUpdateState] = useState<UpdateCheckResult>({ state: "idle" });
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [currentVersion, setCurrentVersion] = useState("");
   const [currentVersionError, setCurrentVersionError] = useState("");
   const [confirmClaudeDirChange, setConfirmClaudeDirChange] = useState(false);
   const updating = updateState.state === "checking" || updateState.state === "installing";
-  const updateNetwork = () => ({ proxy_url: updateProxy.trim(), download_mirror: updateMirror.trim() });
+  const missingUpdateAddress = isTauriRuntime() && (
+    (updateNetworkMode === "proxy" && !updateProxy.trim()) ||
+    (updateNetworkMode === "mirror" && !updateMirror.trim())
+  );
+  const updateNetwork = () => {
+    if (updateNetworkMode === "proxy") {
+      return { proxy_url: updateProxy.trim(), download_mirror: "" };
+    }
+    if (updateNetworkMode === "direct") {
+      return { proxy_url: "", download_mirror: "" };
+    }
+    return { proxy_url: "", download_mirror: updateMirror.trim() };
+  };
+  const selectNetworkMode = (mode: UpdateNetworkMode) => {
+    if (updating || !settings) return;
+    setUpdateNetworkMode(mode);
+    setUpdateState({ state: "idle" });
+    setUpdateDialogOpen(false);
+  };
 
   useEffect(() => {
     if (!settings) return;
@@ -92,8 +113,26 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
     setAntigravity(settings.antigravity_dir ?? "");
     setAntigravityApp(settings.antigravity_app_dir ?? "");
     setBackup(settings.backup_dir);
-    setUpdateProxy(settings.update_network?.proxy_url ?? "");
-    setUpdateMirror(settings.update_network?.download_mirror ?? DEFAULT_DOWNLOAD_MIRROR);
+    const savedNetwork = settings.update_network;
+    if (!savedNetwork) {
+      setUpdateNetworkMode("mirror");
+      setUpdateMirror(DEFAULT_DOWNLOAD_MIRROR);
+      setUpdateProxy("");
+    } else if (savedNetwork.proxy_url?.trim()) {
+      setUpdateNetworkMode("proxy");
+      setUpdateProxy(savedNetwork.proxy_url);
+      setUpdateMirror(
+        savedNetwork.download_mirror?.trim() ? savedNetwork.download_mirror : DEFAULT_DOWNLOAD_MIRROR,
+      );
+    } else if (savedNetwork.download_mirror?.trim()) {
+      setUpdateNetworkMode("mirror");
+      setUpdateMirror(savedNetwork.download_mirror);
+      setUpdateProxy("");
+    } else {
+      setUpdateNetworkMode("direct");
+      setUpdateProxy("");
+      setUpdateMirror(DEFAULT_DOWNLOAD_MIRROR);
+    }
   }, [settings]);
 
   useEffect(() => {
@@ -287,7 +326,7 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
       antigravity_dir: antigravity,
       antigravity_app_dir: antigravityApp.trim(),
       backup_dir: backup,
-      update_network: updateNetwork(),
+      ...(isTauriRuntime() ? { update_network: updateNetwork() } : {}),
     });
     toast.success("设置已保存");
     await load();
@@ -306,6 +345,7 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
   const checkUpdate = async () => {
     if (updating) return;
     setUpdateState({ state: "checking" });
+    setUpdateDialogOpen(false);
     try {
       const update = await api.checkAppUpdate(updateNetwork());
       setCurrentVersion(update.current_version);
@@ -314,7 +354,11 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
         ...update,
         state: update.available ? "available" : "current",
       });
+      if (update.available) {
+        setUpdateDialogOpen(true);
+      }
     } catch (e: any) {
+      console.error("[settings] checkAppUpdate failed", e);
       setUpdateState({ state: "error", message: String(e?.message ?? e) });
     }
   };
@@ -326,9 +370,11 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
     try {
       await api.installAppUpdate(updateNetwork());
       toast.success("更新安装已开始");
+      setUpdateDialogOpen(false);
     } catch (e: any) {
+      console.error("[settings] installAppUpdate failed", e);
       setUpdateState({ ...update, state: "available" });
-      toast.error("更新失败: " + String(e?.message ?? e));
+      toast.error("安装更新失败");
     }
   };
 
@@ -336,7 +382,8 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
     try {
       await api.openLatestReleasePage();
     } catch (e: any) {
-      toast.error("打开 Release 页面失败: " + String(e?.message ?? e));
+      console.error("[settings] openLatestReleasePage failed", e);
+      toast.error("打开下载页面失败");
     }
   };
 
@@ -570,7 +617,7 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
                 variant="outline"
                 size="sm"
                 className="h-8 shrink-0 gap-1.5"
-                disabled={updating || !settings}
+                disabled={updating || !settings || missingUpdateAddress}
                 onClick={checkUpdate}
               >
                 <RefreshCw className={updateState.state === "checking" ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
@@ -580,42 +627,102 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
             {isTauriRuntime() ? (
               <div className="space-y-3 rounded-md border bg-muted/20 p-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor="update-proxy" className="text-xs">更新代理地址（可选）</Label>
-                  <Input
-                    id="update-proxy"
-                    aria-label="更新代理地址"
-                    aria-describedby="update-proxy-help"
-                    value={updateProxy}
-                    onChange={(event) => { setUpdateProxy(event.target.value); setUpdateState({ state: "idle" }); }}
-                    placeholder="http://127.0.0.1:7890"
-                    className="font-mono text-xs"
-                    disabled={updating || !settings}
-                    spellCheck={false}
-                  />
-                  <p id="update-proxy-help" className="text-xs leading-5 text-muted-foreground">
-                    用于检查版本和下载。支持 HTTP、HTTPS、SOCKS5（含 socks5h）；留空使用默认网络。
-                  </p>
+                  <Label className="text-xs">连接方式（三选一）</Label>
+                  <div
+                    role="radiogroup"
+                    aria-label="更新网络方式"
+                    className="grid grid-cols-3 gap-1 rounded-md border bg-background p-1"
+                  >
+                    {(
+                      [
+                        { value: "mirror", label: "下载加速" },
+                        { value: "proxy", label: "代理服务器" },
+                        { value: "direct", label: "直连 GitHub" },
+                      ] as const
+                    ).map((option) => {
+                      const active = updateNetworkMode === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          disabled={updating || !settings}
+                          onClick={() => selectNetworkMode(option.value)}
+                          className={
+                            active
+                              ? "rounded bg-secondary px-2 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors disabled:opacity-50"
+                              : "rounded px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                          }
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="update-mirror" className="text-xs">下载加速地址（可选）</Label>
-                  <Input
-                    id="update-mirror"
-                    aria-label="下载加速地址"
-                    aria-describedby="update-mirror-help"
-                    value={updateMirror}
-                    onChange={(event) => { setUpdateMirror(event.target.value); setUpdateState({ state: "idle" }); }}
-                    placeholder="https://你的加速服务地址/"
-                    className="font-mono text-xs"
-                    disabled={updating || !settings}
-                    spellCheck={false}
-                  />
-                  <p id="update-mirror-help" className="text-xs leading-5 text-muted-foreground">
-                    默认使用 ghproxy.net，可改为其他支持拼接 GitHub 完整下载链接的服务前缀，清空后直接下载。仅加速应用内更新包下载，版本信息仍从 GitHub 获取。
+
+                {updateNetworkMode === "mirror" && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="update-mirror" className="text-xs">下载加速地址</Label>
+                    <Input
+                      id="update-mirror"
+                      aria-label="下载加速地址"
+                      aria-describedby="update-mirror-help"
+                      aria-invalid={missingUpdateAddress}
+                      value={updateMirror}
+                      onChange={(event) => {
+                        setUpdateMirror(event.target.value);
+                        setUpdateState({ state: "idle" });
+                        setUpdateDialogOpen(false);
+                      }}
+                      placeholder="https://ghproxy.net/"
+                      className="font-mono text-xs"
+                      disabled={updating || !settings}
+                      spellCheck={false}
+                    />
+                    <p id="update-mirror-help" className="text-xs leading-5 text-muted-foreground">
+                      仅加速安装包下载，版本信息仍直接获取自 GitHub。
+                    </p>
+                  </div>
+                )}
+
+                {updateNetworkMode === "proxy" && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="update-proxy" className="text-xs">更新代理地址</Label>
+                    <Input
+                      id="update-proxy"
+                      aria-label="更新代理地址"
+                      aria-describedby="update-proxy-help"
+                      aria-invalid={missingUpdateAddress}
+                      value={updateProxy}
+                      onChange={(event) => {
+                        setUpdateProxy(event.target.value);
+                        setUpdateState({ state: "idle" });
+                        setUpdateDialogOpen(false);
+                      }}
+                      placeholder="http://127.0.0.1:7890"
+                      className="font-mono text-xs"
+                      disabled={updating || !settings}
+                      spellCheck={false}
+                    />
+                    <p id="update-proxy-help" className="text-xs leading-5 text-muted-foreground">
+                      用于检查版本与下载，支持 HTTP、HTTPS、SOCKS5（含 socks5h）。
+                    </p>
+                  </div>
+                )}
+
+                {updateNetworkMode === "direct" && (
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    直接连接 GitHub 检查并下载更新，不使用代理或下载加速。
                   </p>
-                </div>
-                <p className="text-xs leading-5 text-muted-foreground">
-                  检查和下载使用当前填写值；点击“保存设置”后，下次打开仍会保留。
-                </p>
+                )}
+
+                {missingUpdateAddress && (
+                  <p className="text-xs text-destructive" role="alert">
+                    请填写{updateNetworkMode === "proxy" ? "代理" : "加速"}地址，或选择直连 GitHub。
+                  </p>
+                )}
               </div>
             ) : (
               <p className="text-xs text-muted-foreground">网页版使用浏览器的网络和代理设置。</p>
@@ -624,20 +731,27 @@ export function SettingsSheet({ trigger, open: controlledOpen, onOpenChange }: P
               state={updateState}
               currentVersion={currentVersion}
               currentVersionError={currentVersionError}
-              onOpenRelease={openReleasePage}
-              onInstall={installUpdate}
+              onOpenDialog={() => setUpdateDialogOpen(true)}
             />
           </div>
           </div>
         </div>
 
         <SheetFooter className="shrink-0 border-t bg-background px-6 py-4">
-          <Button onClick={onSave} className="w-full" disabled={updating || !settings}>
+          <Button onClick={onSave} className="w-full" disabled={updating || !settings || missingUpdateAddress}>
             保存设置
           </Button>
         </SheetFooter>
       </SheetContent>
     </Sheet>
+    <UpdateDialog
+      open={updateDialogOpen && (updateState.state === "available" || updateState.state === "installing")}
+      onOpenChange={setUpdateDialogOpen}
+      update={updateState.state === "available" || updateState.state === "installing" ? updateState : null}
+      installing={updateState.state === "installing"}
+      onInstall={installUpdate}
+      onOpenRelease={openReleasePage}
+    />
     <DangerDialog
       open={confirmClaudeDirChange}
       onOpenChange={setConfirmClaudeDirChange}
@@ -715,14 +829,12 @@ function UpdateStatus({
   state,
   currentVersion,
   currentVersionError,
-  onOpenRelease,
-  onInstall,
+  onOpenDialog,
 }: {
   state: UpdateCheckResult;
   currentVersion: string;
   currentVersionError: string;
-  onOpenRelease: () => void;
-  onInstall: () => void;
+  onOpenDialog: () => void;
 }) {
   if (state.state === "idle") {
     return (
@@ -763,40 +875,19 @@ function UpdateStatus({
     );
   }
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge variant="outline" className="gap-1 border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400">
-          有新版本 {state.latest_version}，当前 {state.current_version}
-        </Badge>
-      </div>
-
-      {state.can_auto_install && state.install_dir && (
-        <div className="rounded-md border bg-muted/25 px-3 py-2 text-xs leading-5 text-muted-foreground">
-          <div>
-            更新位置：
-            <span className="break-all font-mono text-[11px] text-foreground/80">
-              {state.install_dir}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {state.message && (
-        <p className="text-xs leading-5 text-amber-600 dark:text-amber-400">{state.message}</p>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        {state.can_auto_install && (
-          <Button size="sm" className="h-8 gap-1.5" onClick={onInstall}>
-            <Download className="h-3.5 w-3.5" />
-            下载并安装
-          </Button>
-        )}
-        <Button variant="secondary" size="sm" className="h-8 gap-1.5" onClick={onOpenRelease}>
-          <ExternalLink className="h-3.5 w-3.5" />
-          {state.can_auto_install ? "查看发布页" : "打开下载页面"}
-        </Button>
-      </div>
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2">
+      <Badge variant="outline" className="gap-1 border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400">
+        有新版本 {state.latest_version}（当前 {state.current_version}）
+      </Badge>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 px-2.5 text-xs"
+        onClick={onOpenDialog}
+      >
+        查看更新
+      </Button>
     </div>
   );
 }

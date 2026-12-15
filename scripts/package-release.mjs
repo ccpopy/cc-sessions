@@ -357,7 +357,7 @@ function run(command, args, options = {}) {
 }
 
 async function copyLicenseNotices(destinationRoot) {
-  for (const item of ["LICENSE", "third_party_licenses/magpie-MIT.txt"]) {
+  for (const item of ["LICENSE", "third_party_licenses/magpie-MIT.txt", "third_party_licenses/lobehub-icons-MIT.txt"]) {
     await copyRepoItem(item, destinationRoot);
   }
 }

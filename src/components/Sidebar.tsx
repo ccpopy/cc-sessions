@@ -90,6 +90,8 @@ const providerItemsMap: Record<SessionProvider, NavItem[]> = {
   ],
   antigravity: [
     { to: "/antigravity/sessions", icon: MessageSquare, label: "会话" },
+    { to: "/antigravity/backups", icon: Archive, label: "备份" },
+    { to: "/antigravity/transfer", icon: Package, label: "导出 / 导入" },
   ],
 };
 

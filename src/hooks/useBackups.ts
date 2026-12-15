@@ -63,7 +63,7 @@ export function useBackupIndex(provider?: SessionProvider, enabled = true) {
           const detail = await api.openBackup(backupDir, b.path);
           for (const s of detail.manifest.sessions) {
             const itemProvider = s.provider ?? detail.manifest.provider ?? provider ?? "codex";
-            if (itemProvider === "opencode") {
+            if (itemProvider === "opencode" || itemProvider === "antigravity") {
               const identity = sessionIdentityFromPath(itemProvider, "", s.id);
               (map[identity] ||= []).push(b.path);
               continue;

@@ -97,7 +97,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
   const supportsSubagentView = !isCursor;
   const { index: backupIndex, error: backupIndexError } = useBackupIndex(
     provider,
-    !isAntigravity,
+    true,
   );
   const selected = useSelection((s) => s.selected);
   const setSelection = useSelection((s) => s.set);
@@ -423,7 +423,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
     [searchResultIds, selected],
   );
   const canSelectSearchResults =
-    !isAntigravity && query.trim().length > 0 && !loading && searchResultIds.length > 0;
+    query.trim().length > 0 && !loading && searchResultIds.length > 0;
   const allSearchResultsSelected =
     canSelectSearchResults && selectedSearchResultCount === searchResultIds.length;
   const toggleSearchResultSelection = useCallback(() => {
@@ -732,7 +732,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
         stats={loading ? "加载中…" : `${visibleSessions.length} 条`}
         onRefresh={() => refreshAll()}
         refreshing={loading}
-        onBulkBackup={isAntigravity ? undefined : onBulkBackup}
+        onBulkBackup={onBulkBackup}
         onBulkDelete={isAntigravity ? undefined : onBulkDelete}
         onContentSearch={() => setContentSearchOpen(true)}
         showListTools
@@ -1091,7 +1091,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
           <SessionList
             sessions={visibleSessions}
             scrollElementRef={sessionScrollRef}
-            selectable={!isAntigravity}
+            selectable
             backupIndex={backupIndex}
             overlay={overlay}
             currentProvider={currentProvider}
@@ -1105,7 +1105,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
             onCopyResume={onCopyResume}
             onRevealCwd={onReveal}
             onArchiveToggle={supportsArchiveMutation ? onArchiveToggle : undefined}
-            onBackup={isAntigravity ? undefined : onBackup}
+            onBackup={onBackup}
             onDelete={isAntigravity ? undefined : onDelete}
             onClone={isCodex ? onCloneOne : undefined}
             onDuplicate={isCodex || provider === "claude" || provider === "opencode" ? onDuplicate : undefined}

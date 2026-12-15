@@ -43,6 +43,7 @@ const PROVIDER_CODEX: &str = "codex";
 const PROVIDER_CLAUDE: &str = "claude";
 const PROVIDER_OPENCODE: &str = "opencode";
 const PROVIDER_CURSOR: &str = "cursor";
+const PROVIDER_ANTIGRAVITY: &str = "antigravity";
 const DEFAULT_SANDBOX_POLICY: &str = "read-only";
 const DEFAULT_APPROVAL_MODE: &str = "on-request";
 const DEFAULT_MEMORY_MODE: &str = "enabled";
@@ -644,6 +645,15 @@ pub fn export_session_bundles_with_dirs(
         );
         return export_cursor_session_bundles(
             &cursor,
+            &PathBuf::from(out_dir),
+            &targets,
+            machine_label.as_deref(),
+            export_group.as_deref(),
+        );
+    }
+    if provider_name == PROVIDER_ANTIGRAVITY {
+        return export_antigravity_session_bundles(
+            &dirs,
             &PathBuf::from(out_dir),
             &targets,
             machine_label.as_deref(),
@@ -1460,6 +1470,30 @@ pub fn export_all_bundles_in_range_with_dirs(
             export_group.as_deref(),
         );
     }
+    if provider_name == PROVIDER_ANTIGRAVITY {
+        let app_dir = crate::antigravity_sessions::resolve_app_dir(
+            dirs.antigravity_app_dir.as_deref().unwrap_or(""),
+        );
+        let targets =
+            crate::antigravity_sessions::list_sessions(&dirs.antigravity_path(), &app_dir)?
+                .into_iter()
+                .filter(|session| !active_only || !session.archived)
+                .filter(|session| {
+                    updated_at_in_range(session.updated_at, from_updated_at, to_updated_at)
+                })
+                .map(|session| BundleExportTarget {
+                    id: session.id,
+                    rollout_path: Some(session.rollout_path),
+                })
+                .collect::<Vec<_>>();
+        return export_antigravity_session_bundles(
+            &dirs,
+            &PathBuf::from(out_dir),
+            &targets,
+            machine_label.as_deref(),
+            export_group.as_deref(),
+        );
+    }
 
     let codex = PathBuf::from(&codex_dir);
     let out = PathBuf::from(&out_dir);
@@ -1631,11 +1665,13 @@ pub fn verify_bundles(src_dir: String, provider: Option<String>) -> AppResult<Ve
                 validate_claude_bundle_rollout_relpath(source_rel, &it.manifest.session_id)?;
                 rel
             }
-            PROVIDER_OPENCODE | PROVIDER_CURSOR => validate_snapshot_bundle_relpath(
-                provider,
-                &it.manifest.rollout_relpath,
-                &it.manifest.session_id,
-            )?,
+            PROVIDER_OPENCODE | PROVIDER_CURSOR | PROVIDER_ANTIGRAVITY => {
+                validate_snapshot_bundle_relpath(
+                    provider,
+                    &it.manifest.rollout_relpath,
+                    &it.manifest.session_id,
+                )?
+            }
             _ => validate_codex_bundle_rollout_relpath(
                 &it.manifest.rollout_relpath,
                 &it.manifest.session_id,
@@ -1658,6 +1694,12 @@ pub fn verify_bundles(src_dir: String, provider: Option<String>) -> AppResult<Ve
             claude_bundle_sidecar(&bundle_root, &it.manifest)?;
         } else if provider == PROVIDER_OPENCODE {
             crate::opencode_transfer::verify_snapshot_file(&file, &it.manifest.session_id)?;
+        } else if provider == PROVIDER_ANTIGRAVITY {
+            crate::antigravity_transfer::verify_snapshot_file(&file, &it.manifest.session_id)?;
+            if let Some(sidecar) = it.manifest.sidecar_relpath.as_deref() {
+                let sidecar_path = bundle_root.join(paths::checked_relative_path(sidecar)?);
+                crate::antigravity_transfer::validate_assets_tree(&bundle_root, &sidecar_path)?;
+            }
         }
         let actual = sha256_file(&file)?;
         let artifacts_ok = verify_bundle_artifacts(&bundle_root, &it.manifest)?;
@@ -1788,6 +1830,9 @@ fn import_session_bundles_with_dirs_scoped(
                 import_one_opencode(&opencode, &it, &mode, strict, &project_mappings)
             }
             PROVIDER_CURSOR => import_one_cursor(&cursor, &it, &mode, strict),
+            PROVIDER_ANTIGRAVITY => {
+                import_one_antigravity(&dirs, &it, &mode, strict, &project_mappings)
+            }
             _ => import_one(&codex, &it, &mode, make_visible, strict, &project_mappings),
         };
         let result = match lock {
@@ -2559,6 +2604,285 @@ fn import_one_cursor(
     }
     report.rollout_written = written;
     report.threads_upserted = written;
+    report.ok = true;
+    Ok(report)
+}
+
+fn antigravity_bundle_assets_relpath(id: &str) -> PathBuf {
+    PathBuf::from(PROVIDER_ANTIGRAVITY)
+        .join("assets")
+        .join(paths::sanitize_slug(id))
+}
+
+fn export_antigravity_session_bundles(
+    dirs: &ProviderDirs,
+    out: &Path,
+    targets: &[BundleExportTarget],
+    machine_label: Option<&str>,
+    export_group: Option<&str>,
+) -> AppResult<Vec<ExportReport>> {
+    let machine = machine_label
+        .map(paths::sanitize_slug)
+        .unwrap_or_else(paths::machine_label);
+    let group = paths::sanitize_slug(export_group.unwrap_or("default"));
+    let app_dir = crate::antigravity_sessions::resolve_app_dir(
+        dirs.antigravity_app_dir.as_deref().unwrap_or(""),
+    );
+    let sessions = crate::antigravity_sessions::list_sessions(&dirs.antigravity_path(), &app_dir)?
+        .into_iter()
+        .map(|session| (session.id.clone(), session))
+        .collect::<HashMap<_, _>>();
+    let (batch_root, final_batch_root) = create_export_batch(out, &machine, &group)?;
+    let mut reports = Vec::with_capacity(targets.len());
+    for target in targets {
+        let result = (|| -> AppResult<ExportReport> {
+            let session = sessions.get(&target.id).ok_or_else(|| {
+                AppError::NotFound(format!("Antigravity 会话不存在: {}", target.id))
+            })?;
+            let bundle_dir = batch_root.join(paths::sanitize_slug(&target.id));
+            crate::path_safety::validate_descendant(
+                &batch_root,
+                &bundle_dir,
+                crate::path_safety::EntryKind::Directory,
+                true,
+                "Antigravity Bundle 导出目录",
+            )?;
+            let relative = PathBuf::from("sessions")
+                .join(format!("{}.json", paths::sanitize_slug(&target.id)));
+            let assets_rel = antigravity_bundle_assets_relpath(&target.id);
+            let assets_rel_str = assets_rel.to_string_lossy().replace('\\', "/");
+            let snapshot_dest = bundle_dir.join(PROVIDER_ANTIGRAVITY).join(&relative);
+            let assets_dest = bundle_dir.join(&assets_rel);
+            let locator = target
+                .rollout_path
+                .as_deref()
+                .unwrap_or(&session.rollout_path);
+            let snapshot = crate::antigravity_transfer::export_session_assets(
+                dirs,
+                &target.id,
+                Some(locator),
+                &snapshot_dest,
+                &assets_dest,
+            )?;
+            let sha = sha256_file(&snapshot_dest)?;
+            let transcript_full = assets_dest
+                .join("brain")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript_full.jsonl");
+            let transcript_compact = assets_dest
+                .join("brain")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let line_count = if transcript_full.is_file() {
+                count_jsonl_lines(&transcript_full)?
+            } else if transcript_compact.is_file() {
+                count_jsonl_lines(&transcript_compact)?
+            } else {
+                0
+            };
+            let artifacts = collect_bundle_artifacts(
+                &bundle_dir,
+                false,
+                Some(assets_rel_str.as_str()),
+                None,
+                None,
+            )?;
+            let cwd = if !session.cwd.is_empty() {
+                session.cwd.clone()
+            } else {
+                snapshot.source_cwd
+            };
+            let manifest = BundleManifest {
+                version: BUNDLE_VERSION,
+                provider: Some(PROVIDER_ANTIGRAVITY.to_string()),
+                session_id: target.id.clone(),
+                rollout_relpath: relative.to_string_lossy().replace('\\', "/"),
+                source_relpath: None,
+                sidecar_relpath: Some(assets_rel_str),
+                companions_relpath: None,
+                tasks_relpath: None,
+                exported_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: session.updated_at.max(snapshot.source_updated_at),
+                thread_name: session.title.clone(),
+                session_cwd: cwd,
+                session_source: Some(snapshot.store),
+                session_originator: Some("Antigravity".to_string()),
+                model_provider: session.model.clone(),
+                export_machine: machine.clone(),
+                export_group: group.clone(),
+                sha256_rollout: sha,
+                rollout_line_count: line_count,
+                has_history: false,
+                artifacts,
+            };
+            fs::write(
+                bundle_dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest)?,
+            )?;
+            Ok(ExportReport {
+                session_id: target.id.clone(),
+                ok: true,
+                bundle_path: Some(bundle_dir.to_string_lossy().into_owned()),
+                error: None,
+                skipped_reason: None,
+            })
+        })();
+        reports.push(result.unwrap_or_else(|error| ExportReport {
+            session_id: target.id.clone(),
+            ok: false,
+            bundle_path: None,
+            error: Some(error.to_string()),
+            skipped_reason: None,
+        }));
+    }
+    if reports.iter().any(|report| report.ok) {
+        if let Err(error) = publish_export_batch(&batch_root, &final_batch_root, &mut reports) {
+            return Err(match remove_path_recursive(&batch_root) {
+                Ok(()) => error,
+                Err(cleanup_error) => {
+                    AppError::Other(format!("{error}；清理临时导出目录失败: {cleanup_error}"))
+                }
+            });
+        }
+    } else {
+        remove_path_recursive(&batch_root)?;
+    }
+    Ok(reports)
+}
+
+fn local_antigravity_updated_at(dirs: &ProviderDirs, store: &str, session_id: &str) -> Option<i64> {
+    let app_dir = crate::antigravity_sessions::resolve_app_dir(
+        dirs.antigravity_app_dir.as_deref().unwrap_or(""),
+    );
+    let sessions = if store == "cli" {
+        crate::antigravity_sessions::list_sessions(&dirs.antigravity_path(), Path::new(""))
+    } else {
+        crate::antigravity_sessions::list_sessions(Path::new(""), &app_dir)
+    }
+    .ok()?;
+    sessions
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .map(|s| s.updated_at)
+}
+
+fn import_one_antigravity(
+    dirs: &ProviderDirs,
+    item: &BundleListItem,
+    mode: &ImportMode,
+    strict: bool,
+    project_mappings: &HashMap<String, String>,
+) -> AppResult<ImportReport> {
+    let mut report = ImportReport {
+        desktop_restart_required: false,
+        session_id: item.manifest.session_id.clone(),
+        ok: false,
+        rollout_written: false,
+        history_appended: 0,
+        threads_upserted: false,
+        index_appended: false,
+        skipped_reason: None,
+        error: None,
+        verified: false,
+        sha_mismatch: false,
+    };
+    let bundle_root = validate_bundle_item_root(item)?;
+    let relative = validate_snapshot_bundle_relpath(
+        PROVIDER_ANTIGRAVITY,
+        &item.manifest.rollout_relpath,
+        &item.manifest.session_id,
+    )?;
+    let source = bundle_root.join(PROVIDER_ANTIGRAVITY).join(relative);
+    if !crate::path_safety::validate_descendant(
+        &bundle_root,
+        &source,
+        crate::path_safety::EntryKind::File,
+        true,
+        "Antigravity bundle 快照",
+    )? {
+        report.error = Some(format!(
+            "Antigravity bundle 快照缺失: {}",
+            source.to_string_lossy()
+        ));
+        return Ok(report);
+    }
+    let artifacts_ok = verify_bundle_artifacts(&bundle_root, &item.manifest)?;
+    let actual = sha256_file(&source)?;
+    if actual != item.manifest.sha256_rollout || (item.manifest.version >= 2 && !artifacts_ok) {
+        report.sha_mismatch = true;
+        if strict {
+            report.error = Some("sha256 或资产校验不一致，strict 模式跳过".into());
+            return Ok(report);
+        }
+    } else {
+        report.verified = true;
+    }
+
+    let mut snapshot =
+        crate::antigravity_transfer::read_snapshot(&source, &item.manifest.session_id)?;
+    // 导入页面使用清单中显示的项目路径，可能来自缓存而非摘要表。
+    if !item.manifest.session_cwd.is_empty() {
+        snapshot.source_cwd.clone_from(&item.manifest.session_cwd);
+    }
+    let assets_dir = item
+        .manifest
+        .sidecar_relpath
+        .as_deref()
+        .map(|raw| -> AppResult<PathBuf> {
+            let rel = paths::checked_relative_path(raw)?;
+            if rel != antigravity_bundle_assets_relpath(&item.manifest.session_id) {
+                return Err(AppError::Path(format!(
+                    "Antigravity bundle sidecar 路径与会话 ID 不匹配: {}",
+                    item.manifest.session_id
+                )));
+            }
+            let dir = bundle_root.join(rel);
+            crate::antigravity_transfer::validate_assets_tree(&bundle_root, &dir)?;
+            Ok(dir)
+        })
+        .transpose()?;
+
+    let overwrite = match mode {
+        ImportMode::Skip => false,
+        ImportMode::Overwrite => true,
+        ImportMode::KeepLocal => {
+            if let Some(local_updated_at) =
+                local_antigravity_updated_at(dirs, &snapshot.store, &snapshot.session_id)
+            {
+                let bundle_updated_at = snapshot.source_updated_at.max(item.manifest.updated_at);
+                if local_updated_at == 0
+                    || bundle_updated_at == 0
+                    || local_updated_at >= bundle_updated_at
+                {
+                    report.skipped_reason = Some(format!(
+                        "本地会话较新或相同（本地 {local_updated_at}，bundle {bundle_updated_at}）"
+                    ));
+                    report.ok = true;
+                    return Ok(report);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    let written = crate::antigravity_transfer::import_session_assets(
+        dirs,
+        &snapshot,
+        assets_dir.as_deref(),
+        overwrite,
+        project_mappings,
+    )?;
+    if !written {
+        report.skipped_reason = Some("目标目录已存在同 ID 会话，按跳过处理".into());
+    } else {
+        report.desktop_restart_required = snapshot.store == "app";
+    }
+    report.rollout_written = written;
+    report.threads_upserted = written && snapshot.summary_row.is_some();
     report.ok = true;
     Ok(report)
 }
@@ -6893,6 +7217,160 @@ mod tests {
         assert!(!external.join("destination").exists());
 
         remove_test_directory_link(&linked_parent);
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_bundle_export_verify_tamper_and_import_with_project_mapping() -> AppResult<()> {
+        let root = temp_dir("cc-session-manager-ag-bundle-test");
+        let src_cli = root.join("src-cli");
+        let src_app = root.join("src-app");
+        let dst_cli = root.join("dst-cli");
+        let dst_app = root.join("dst-app");
+        let bundles_out = root.join("bundles");
+        fs::create_dir_all(src_cli.join("conversations"))?;
+        fs::create_dir_all(src_cli.join("brain"))?;
+        fs::create_dir_all(&src_app)?;
+        fs::create_dir_all(&dst_cli)?;
+        fs::create_dir_all(&dst_app)?;
+
+        let id = "12345678-1234-1234-1234-1234567890ab";
+        fs::create_dir_all(
+            src_cli
+                .join("brain")
+                .join(id)
+                .join(".system_generated")
+                .join("logs"),
+        )?;
+        fs::write(
+            src_cli.join("brain").join(id).join(".system_generated").join("logs").join("transcript_full.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-10T01:00:00Z\",\"content\":\"bundle prompt\"}\n",
+        )?;
+        let conv_conn =
+            rusqlite::Connection::open(src_cli.join("conversations").join(format!("{id}.db")))?;
+        conv_conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB); INSERT INTO steps VALUES (0, X'CAFE');")?;
+        drop(conv_conn);
+        let sconn = rusqlite::Connection::open(src_cli.join("conversation_summaries.db"))?;
+        sconn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, source TEXT, app_data_dir TEXT);
+             INSERT INTO conversation_summaries VALUES ('12345678-1234-1234-1234-1234567890ab', 'AG Bundle', 'bundle prompt', 1, '2026-12-10 01:00:00+00:00', '[\"file:///f%3A/old/proj\"]', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'antigravity-cli');"
+        )?;
+        // The list can obtain the displayed project from the cache even when the summary has no URI.
+        sconn.execute(
+            "UPDATE conversation_summaries SET workspace_uris = '[]'",
+            [],
+        )?;
+        fs::create_dir_all(src_cli.join("cache"))?;
+        fs::write(
+            src_cli.join("cache/last_conversations.json"),
+            serde_json::to_vec(&serde_json::json!({"/old/proj": id}))?,
+        )?;
+        drop(sconn);
+
+        let src_dirs = ProviderDirs {
+            antigravity_dir: Some(src_cli.to_string_lossy().into_owned()),
+            antigravity_app_dir: Some(src_app.to_string_lossy().into_owned()),
+            ..ProviderDirs::default()
+        };
+        let exported = export_session_bundles_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            src_dirs,
+            bundles_out.to_string_lossy().into_owned(),
+            vec![id.to_string()],
+            None,
+            Some("machine-a".to_string()),
+            Some("group-1".to_string()),
+        )?;
+        assert_eq!(exported.len(), 1);
+        assert!(exported[0].ok, "{:?}", exported[0].error);
+
+        let verified = verify_bundles(
+            bundles_out.to_string_lossy().into_owned(),
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+        )?;
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].verified, Some(true));
+
+        let dst_dirs = ProviderDirs {
+            antigravity_dir: Some(dst_cli.to_string_lossy().into_owned()),
+            antigravity_app_dir: Some(dst_app.to_string_lossy().into_owned()),
+            ..ProviderDirs::default()
+        };
+        let mapping = vec![ProjectPathMapping {
+            source_cwd: "/old/proj".to_string(),
+            target_cwd: "D:\\new\\proj".to_string(),
+        }];
+        let imported = import_session_bundles_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            bundles_out.to_string_lossy().into_owned(),
+            dst_dirs.clone(),
+            ImportMode::Skip,
+            false,
+            true,
+            mapping,
+            None,
+        )?;
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].ok, "{:?}", imported[0].error);
+        assert!(imported[0].verified);
+        assert!(imported[0].rollout_written);
+
+        assert_eq!(verified[0].manifest.session_cwd, "/old/proj");
+        let mapped: String = rusqlite::Connection::open(dst_cli.join("conversation_summaries.db"))?
+            .query_row(
+                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+        assert_eq!(mapped, r#"["file:///d%3A/new/proj"]"#);
+
+        // Second Skip run must skip cleanly
+        let skipped = import_session_bundles_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            bundles_out.to_string_lossy().into_owned(),
+            dst_dirs.clone(),
+            ImportMode::Skip,
+            false,
+            true,
+            Vec::new(),
+            None,
+        )?;
+        assert!(skipped[0].ok);
+        assert!(!skipped[0].rollout_written);
+        assert!(skipped[0].skipped_reason.is_some());
+
+        // Tamper an asset file inside the bundle -> verify_bundles detects false & strict import rejects
+        let bundle_path = PathBuf::from(exported[0].bundle_path.as_ref().unwrap());
+        fs::write(
+            bundle_path
+                .join("antigravity")
+                .join("assets")
+                .join(id)
+                .join("brain")
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript_full.jsonl"),
+            "tampered\n",
+        )?;
+        let reverified = verify_bundles(
+            bundles_out.to_string_lossy().into_owned(),
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+        )?;
+        assert_eq!(reverified[0].verified, Some(false));
+        let tampered_import = import_session_bundles_with_dirs(
+            Some(PROVIDER_ANTIGRAVITY.to_string()),
+            bundles_out.to_string_lossy().into_owned(),
+            dst_dirs,
+            ImportMode::Overwrite,
+            false,
+            true,
+            Vec::new(),
+            None,
+        )?;
+        assert!(!tampered_import[0].ok);
+        assert!(tampered_import[0].sha_mismatch);
+
         fs::remove_dir_all(root).ok();
         Ok(())
     }

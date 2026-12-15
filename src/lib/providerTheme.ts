@@ -1,5 +1,12 @@
 import type { ComponentType } from "react";
-import { Bot, Braces, MousePointer2, Orbit, Sparkles } from "lucide-react";
+import { Bot } from "lucide-react";
+import {
+  AntigravityIcon,
+  ClaudeIcon,
+  CodexIcon,
+  CursorIcon,
+  OpenCodeIcon,
+} from "@/components/icons/ProviderIcons";
 import type { SessionProvider } from "@/lib/api";
 
 /**
@@ -28,11 +35,11 @@ const LABELS: Record<SessionProvider, string> = {
 };
 
 const ICONS: Record<SessionProvider, ComponentType<{ className?: string }>> = {
-  codex: Bot,
-  claude: Sparkles,
-  opencode: Braces,
-  cursor: MousePointer2,
-  antigravity: Orbit,
+  codex: CodexIcon,
+  claude: ClaudeIcon,
+  opencode: OpenCodeIcon,
+  cursor: CursorIcon,
+  antigravity: AntigravityIcon,
 };
 
 /** 把 provider 标识转成界面文案；未知取值原样返回，便于排查后端新增来源。 */

@@ -8,7 +8,7 @@ import { inflateRawSync } from "node:zlib";
 import test from "node:test";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const notices = ["LICENSE", "third_party_licenses/magpie-MIT.txt"];
+const notices = ["LICENSE", "third_party_licenses/magpie-MIT.txt", "third_party_licenses/lobehub-icons-MIT.txt"];
 
 // Read the actual ZIP central directory and payloads, rather than checking script text.
 function readZip(buffer) {
@@ -85,7 +85,7 @@ test("all release ZIPs include exact license notices and preserve their payloads
   await assert.rejects(fs.access(path.join(root, "release", ".tmp")));
 });
 
-test("Tauri bundles map both notices to readable resource paths", async () => {
+test("Tauri bundles map all notices to readable resource paths", async () => {
   const config = JSON.parse(await fs.readFile(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"));
   for (const notice of notices) {
     assert.equal(config.bundle.resources[`../${notice}`], notice);

@@ -1,6 +1,6 @@
 [package]
 name = "cc-session-manager"
-version = "0.7.8"
+version = "0.7.9"
 description = "CC Sessions"
 authors = ["zjsmew"]
 edition = "2021"

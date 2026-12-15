@@ -30,8 +30,8 @@ CC Sessions 是一款轻量化多 Agent 会话管理工具，统一管理本机�
 | 会话整理 | 重命名、删除、按项目分组，并复制继续对话的命令 | 支持 | 支持 | 支持 | 支持 | 仅按项目分组与复制 CLI 续聊命令 |
 | 正文搜索与预览 | 搜索完整对话，按时间线查看消息和工具过程 | 支持 | 支持 | 支持 | 支持 | 支持 |
 | 编辑与撤销 | 修改文本、删除上下文事件、撤销编辑或恢复原始快照 | 支持 | 支持 | 支持 | 不支持 | 不支持 |
-| 备份与恢复 | 为选中的会话创建备份，并在需要时恢复 | 支持 | 支持 | 支持 | 支持 | 不支持 |
-| 导入与导出 | 生成可迁移的会话包，或导出为 Markdown | 支持 | 支持 | 支持 | 支持 | 仅 Markdown 导出 |
+| 备份与恢复 | 为选中的会话创建备份，并在需要时恢复 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 导入与导出 | 生成可迁移的会话包，或导出为 Markdown | 支持 | 支持 | 支持 | 支持 | 支持 |
 | 移动会话目录 | 把会话关联到新的项目目录，并更新相关记录 | 支持 | 支持 | 支持 | 不支持 | 不支持 |
 | 归档 | 隐藏暂时不用的会话，之后可以取消归档 | 支持 | 不支持 | 支持 | 支持 | 仅只读查看已归档 |
 | 会话转换 | 创建新的可续聊会话 | 支持 | 支持 | 不支持 | 只能转出 | 只能转出 |
@@ -43,7 +43,7 @@ CC Sessions 是一款轻量化多 Agent 会话管理工具，统一管理本机�
 
 会话转换会创建新的目标会话，不修改来源文件。编辑、导入、移动、恢复和删除会写入本地数据。桌面版会在高风险操作前显示确认信息，CLI 交互菜单会要求输入 `yes`。
 
-Cursor 的会话存在一个共享数据库里，改动方式和其他工具不同，使用前请看 [Cursor 会话](#cursor-会话)。Antigravity 原生数据始终保持严格只读，支持查看、导出 Markdown 以及单向转换为 Claude Code / Codex 会话，使用说明见 [Antigravity 会话](#antigravity-会话)。
+Cursor 的会话存在一个共享数据库里，改动方式和其他工具不同，使用前请看 [Cursor 会话](#cursor-会话)。Antigravity 支持只读浏览、备份与恢复、跨机迁移及单向转换为 Claude Code / Codex 会话，使用说明见 [Antigravity 会话](#antigravity-会话)。
 
 ## 安装
 
@@ -87,12 +87,13 @@ Release 最下方的 `Source code (zip)` 和 `Source code (tar.gz)` 是 GitHub �
 
 所有桌面版都可以检查 GitHub Release。Windows 安装版和便携版还可以校验下载文件并自动安装，便携版会替换当前解压目录中的程序文件。macOS、Linux 和命令行自带的网页界面会提供下载入口，不会自动替换当前程序。
 
-桌面版的「设置 → 版本更新」支持两项可选网络设置，可单独使用或同时使用：
+检查到新版本时会弹出更新说明。关闭后可在「设置 → 版本更新」中点击「查看更新」重新打开。桌面版可选择一种连接方式：
 
-- **更新代理地址**：用于检查版本和下载更新包。支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H，例如 `http://127.0.0.1:7890` 或 `socks5h://127.0.0.1:1080`，端口需与本地代理软件一致。留空沿用默认网络。
-- **下载加速地址**：默认填入 `https://ghproxy.net/`，可自行修改，清空后直接从 GitHub 下载。填写支持拼接 GitHub 完整下载链接的服务前缀，默认下载链接形如 `https://ghproxy.net/https://github.com/ccpopy/cc-sessions/releases/download/...`。只影响 Windows 应用内更新包下载；版本信息和校验值仍从 GitHub 获取。
+- **下载加速**：默认使用 `https://ghproxy.net/`，也可以填写支持拼接 GitHub 完整下载链接的服务前缀。只加速 Windows 安装包下载，版本信息和校验值仍直接从 GitHub 获取。
+- **代理服务器**：检查版本和下载更新包都通过指定代理。支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H，例如 `http://127.0.0.1:7890` 或 `socks5h://127.0.0.1:1080`。
+- **直连 GitHub**：检查和下载都不使用代理或加速服务。
 
-检查和下载会使用当前填写的值，点击「保存设置」后供下次使用。更新包仍须通过大小与 SHA-256 校验。网页界面及外部打开的下载页面使用浏览器的网络和代理设置。
+当前选择立即用于检查和下载，点击「保存设置」后供下次使用。更新包仍须通过大小与 SHA-256 校验。网页界面及外部打开的下载页面使用浏览器的网络和代理设置。
 
 ## 数据与安全
 
@@ -151,7 +152,7 @@ Codex 用户还可以处理切换模型服务配置后留下的旧会话，或�
 
 简洁模式是默认选项，只保留用户消息和稳定的最终答复，适合继续对话。原生模式会尝试保留工具调用、图片和过程消息，适合需要完整上下文的场景，但兼容性不如简洁模式稳定。
 
-Codex 与 Claude Code 之间可以互相转换。Cursor 与 Antigravity 主会话只能转出，可以转成 Claude Code 或 Codex 会话继续聊（支持简洁模式与保留工具调用、图片附件的原生模式），但不能反向写入原生库——Cursor 编辑器内会话没有命令行入口，Antigravity 原生数据库也始终保持严格只读。
+Codex 与 Claude Code 之间可以互相转换。Cursor 与 Antigravity 主会话只能转出，可以转成 Claude Code 或 Codex 会话继续聊（支持简洁模式与保留工具调用、图片附件的原生模式），但不能通过会话转换反向写入 Cursor 或 Antigravity。
 
 转换始终创建新会话，不会修改来源文件。OpenCode 暂不参与格式转换。
 
@@ -183,7 +184,10 @@ Cursor 的会话不是一个会话一个文件，而是全部存在 `state.vscdb
 
 CC Sessions 支持以严格只读方式同时扫描 Antigravity CLI（默认 `~/.gemini/antigravity-cli`）与 Antigravity 桌面端（默认 `~/.gemini/antigravity`，可在设置页「Antigravity 桌面端目录」或命令行 `--antigravity-app-dir` 单独指定）的会话记录，并在同 ID 重复时保留最新一条。
 
-- **只读查看与多端展示**：支持会话列表（时间/项目/大小/子会话/已归档视图，展示 `CLI` / `桌面端` 来源徽章、步数与子会话昵称）、对话与思考过程预览、工具返回图片与本地附件查看、子会话总览、提示词时间线、流式全文搜索、Markdown 导出及统计分析；不支持编辑、重命名、归档修改、目录迁移、备份、导出会话包或删除。
+- **只读查看与多端展示**：支持会话列表（时间/项目/大小/子会话/已归档视图，展示 `CLI` / `桌面端` 来源徽章、步数与子会话昵称）、对话与思考过程预览、工具返回图片与本地附件查看、子会话总览、提示词时间线、流式全文搜索、Markdown 导出及统计分析；不支持直接编辑、重命名、修改归档状态、移动工作目录或删除原会话。
+- **备份与还原**：可单条或批量备份，在备份详情中预览对话、校验文件并选择要恢复的会话。备份会保留已有的对话数据库、日志与产物、注解、章节标题和会话摘要，不会凭日志重建缺失的原生数据库。
+- **跨机迁移**：从「导出 / 导入」生成会话包，也可打包成 ZIP。导入时可映射项目路径，并选择跳过已有会话、保留较新版本或强制覆盖。路径映射只更新会话索引中的工作区，不会迁移项目文件或改写原生对话内容。
+- **写入前**：先关闭对应的 Antigravity 客户端。还原或导入会按会话来源写入 CLI 或桌面端目录，默认跳过同 ID 会话；覆盖前请先备份本地版本。
 - **单向转出（`→ Claude Code / Codex`）**：支持将 Antigravity 主会话单向转换为 Claude Code 或 Codex 会话（支持 `simple` 简洁续聊与 `native` 原生工具/图片模式，子会话不支持转换），转换期间 Antigravity 源目录始终保持严格只读。
 - **续聊命令**：来自 `agy` CLI 的主会话会生成 `agy --resume <id>` 续聊命令并可一键复制；桌面端会话与子会话没有独立命令行恢复入口，不展示复制续聊按钮。
 - **历史格式限制**：依赖 `brain/<id>/.system_generated/logs/transcript_full.jsonl`（或 `transcript.jsonl`）读取完整明文对话，早期无 JSONL 日志的 `.pb` 二进制会话会在列表中自动跳过。
@@ -249,6 +253,10 @@ chmod +x cc-sessions
 | 导出会话为 Markdown | `cc-sessions --provider antigravity export-markdown --id <session-id> --out ./session.md` |
 | 创建备份 | `cc-sessions backup create --backup-dir ./backups --id <session-id> --name my-backup` |
 | 导出会话包 | `cc-sessions bundle export --out-dir ./bundles --id <session-id>` |
+| 备份 Antigravity 会话 | `cc-sessions --provider antigravity backup create --backup-dir ./backups --id <session-id>` |
+| 还原 Antigravity 会话 | `cc-sessions --provider antigravity backup restore --backup-path ./backups/<备份名> --id <session-id>` |
+| 导出 Antigravity 会话包 | `cc-sessions --provider antigravity bundle export --out-dir ./bundles --id <session-id>` |
+| 导入 Antigravity 会话包 | `cc-sessions --provider antigravity bundle import --src-dir ./bundles --mode skip --strict` |
 | 导入 OpenCode 会话包 | `cc-sessions --provider opencode bundle import --src-dir ./bundles --mode overwrite --strict` |
 | 把 Cursor 会话转成 Claude Code | `cc-sessions --provider cursor convert <定位符> --to claude` |
 | 把 Antigravity 主会话转成 Claude / Codex | `cc-sessions --provider antigravity convert --id <session-id> --to claude` |
@@ -584,4 +592,4 @@ git push origin vX.Y.Z
 
 ## License
 
-本项目使用 [MIT License](LICENSE)。
+本项目使用 [MIT License](LICENSE)。五种 Agent 图标来自 [LobeHub Icons](https://github.com/lobehub/lobe-icons)，遵循 [MIT 许可](third_party_licenses/lobehub-icons-MIT.txt)。

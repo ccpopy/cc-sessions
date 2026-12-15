@@ -32,8 +32,8 @@ export default function App() {
     defaultProvider === "opencode" || defaultProvider === "antigravity" ? "codex" : defaultProvider;
   const defaultSessionsPath = `/${defaultProvider}/sessions`;
   const defaultRepairPath = `/${defaultRepairProvider}/repair`;
-  const defaultBackupsPath = `/${defaultProvider === "antigravity" ? "codex" : defaultProvider}/backups`;
-  const defaultTransferPath = `/${defaultProvider === "antigravity" ? "codex" : defaultProvider}/transfer`;
+  const defaultBackupsPath = `/${defaultProvider}/backups`;
+  const defaultTransferPath = `/${defaultProvider}/transfer`;
 
   useEffect(() => {
     void load().catch(() => {
@@ -93,6 +93,9 @@ export default function App() {
             <Route path="/cursor/backups/:name" element={<BackupDetailRoute key="cursor-backup-detail" provider="cursor" />} />
             <Route path="/cursor/transfer" element={<TransferRoute key="cursor-transfer" provider="cursor" />} />
             <Route path="/antigravity/sessions" element={<SessionsRoute key="antigravity-sessions" provider="antigravity" />} />
+            <Route path="/antigravity/backups" element={<BackupsRoute key="antigravity-backups" provider="antigravity" />} />
+            <Route path="/antigravity/backups/:name" element={<BackupDetailRoute key="antigravity-backup-detail" provider="antigravity" />} />
+            <Route path="/antigravity/transfer" element={<TransferRoute key="antigravity-transfer" provider="antigravity" />} />
             <Route path="/sessions" element={<Navigate to={defaultSessionsPath} replace />} />
             <Route path="/repair" element={<Navigate to={defaultRepairPath} replace />} />
             <Route path="/backups" element={<Navigate to={defaultBackupsPath} replace />} />
