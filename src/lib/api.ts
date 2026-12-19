@@ -1213,8 +1213,17 @@ export const api = {
     invokeCommand<{ job_id: number } | null>("active_content_search"),
   cancelContentSearch: (jobId: number) =>
     invokeCommand<void>("cancel_content_search", { jobId }),
-  setArchived: (provider: SessionProvider, codexDir: string, id: string, v: boolean, opencodeDir?: string, cursorDir?: string) =>
-    invokeCommand<void>("set_archived", { provider, codexDir, id, v, opencodeDir, cursorDir }),
+  setArchived: (p: {
+    provider: SessionProvider;
+    codexDir: string;
+    opencodeDir?: string;
+    cursorDir?: string;
+    antigravityDir?: string;
+    antigravityAppDir?: string;
+    id: string;
+    rolloutPath: string;
+    v: boolean;
+  }) => invokeCommand<void>("set_archived", p),
   /** 扫描 Cursor 数据库里的空会话、孤儿记录与项目目录已消失的会话。 */
   diagnoseCursorResidue: (codexDir: string, cursorDir?: string) =>
     invokeCommand<CursorResidueReport>("diagnose_cursor_residue", { codexDir, cursorDir }),
@@ -1239,6 +1248,8 @@ export const api = {
     claude_dir?: string;
     opencode_dir?: string;
     cursor_dir?: string;
+    antigravity_dir?: string;
+    antigravity_app_dir?: string;
     id: string;
     rollout_path?: string;
     title: string;
@@ -1248,6 +1259,8 @@ export const api = {
     claudeDir: p.claude_dir,
     opencodeDir: p.opencode_dir,
     cursorDir: p.cursor_dir,
+    antigravityDir: p.antigravity_dir,
+    antigravityAppDir: p.antigravity_app_dir,
     id: p.id,
     rolloutPath: p.rollout_path,
     title: p.title,

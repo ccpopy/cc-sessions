@@ -311,10 +311,11 @@ fn dispatch_invoke(state: &WebuiState, command: &str, args: Value) -> AppResult<
         "cancel_content_search" => to_result_value(content_search::cancel_content_search(
             usize_arg(&args, "jobId")? as u64,
         )),
-        "set_archived" => to_result_value(sessions::set_archived_with_dirs(
+        "set_archived" => to_result_value(sessions::set_archived_with_locator(
             opt_string_arg(&args, "provider")?,
             provider_dirs_arg(&args)?,
             string_arg(&args, "id")?,
+            opt_string_arg(&args, "rolloutPath")?,
             bool_arg(&args, "v")?,
             &state.family_lock,
         )),

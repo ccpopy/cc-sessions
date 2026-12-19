@@ -1,7 +1,7 @@
 """Compare real Web UI fork output with the pinned official SDK, using synthetic data.
 
 Build dist/ and the CLI first. Pass the unmodified session_mutations.py downloaded
-from anthropics/claude-agent-sdk-python commit f101a76aed20655fde8e2c67cd1002bd7e700c3a.
+from anthropics/claude-agent-sdk-python commit a1ee24436e8d3e16ef8ae070d48df18142621372.
 No Claude/model call is made.
 """
 
@@ -26,7 +26,7 @@ from urllib.request import ProxyHandler, build_opener
 import uuid
 
 
-SDK_SHA256 = "16653fb5dbb6e9963e05ef1522e43ba4b8e28fd0b037e4749dde865ca9e4e675"
+SDK_SHA256 = "c81ecbf74672a93158505f47cdffa4ce338325bf7a3e324e91c902cc2d412b0c"
 SOURCE_ID = "10000000-0000-4000-8000-000000000001"
 REPO = Path(__file__).resolve().parent.parent
 
@@ -35,7 +35,7 @@ def load_sdk(path: Path) -> dict:
     content = path.read_bytes()
     assert hashlib.sha256(content).hexdigest() == SDK_SHA256, "SDK source differs from the pinned commit"
     tree = ast.parse(content)
-    names = {"_build_fork_lines", "_parse_fork_transcript"}
+    names = {"_build_fork_lines", "_parse_fork_transcript", "_remap_compact_metadata"}
     selected = [node for node in tree.body if
                 (isinstance(node, ast.FunctionDef) and node.name in names)
                 or (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
@@ -44,7 +44,7 @@ def load_sdk(path: Path) -> dict:
     scope = {
         "json": json, "uuid_mod": uuid, "datetime": datetime, "timezone": timezone,
     }
-    # Execute only the two pure transform functions, not SDK imports or I/O.
+    # Execute only the pure transform functions, not SDK imports or I/O.
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), scope)
     return scope
 
@@ -61,10 +61,23 @@ def normalize(entries: list[dict], session_id: str, source: list[dict], started:
         assert uuid.UUID(value).version == 4 and value not in original and value not in mapping
         mapping[value] = entry.get("forkedFrom", {}).get("messageUuid", f"metadata:{entry['type']}:{i}")
     normalized = []
+    def normalize_kept(value):
+        if isinstance(value, list):
+            return [normalize_kept(v) for v in value]
+        if isinstance(value, str) and value in mapping:
+            return "fork:" + mapping[value]
+        return value
+
     for entry in entries:
         item = dict(entry)
         item["sessionId"] = "<new-session>"
         item["uuid"] = mapping[entry["uuid"]]
+        if "compactMetadata" in item:
+            meta = dict(item["compactMetadata"])
+            for key in ("preservedMessages", "preservedSegment"):
+                if key in meta:
+                    meta[key] = {k: normalize_kept(v) for k, v in meta[key].items()}
+            item["compactMetadata"] = meta
         for key in ("parentUuid", "logicalParentUuid"):
             if entry.get(key) is not None:
                 # A dangling pointer must fail, not be erased by normalization.
@@ -88,6 +101,11 @@ def main() -> None:
     sdk = load_sdk(args.sdk_source)
     fixture = (REPO / "src-tauri/tests/fixtures/claude-fork.jsonl").read_bytes()
     original = [json.loads(line) for line in fixture.splitlines()]
+    original[8]["compactMetadata"].update(
+        preservedMessages={"anchorUuid": original[9]["uuid"], "uuids": [original[1]["uuid"], original[3]["uuid"]]},
+        preservedSegment={"anchorUuid": original[9]["uuid"], "headUuid": original[1]["uuid"], "tailUuid": original[3]["uuid"]},
+    )
+    fixture = b"".join(json.dumps(row).encode() + b"\n" for row in original)
     started = time.time()
     # All requests target our own loopback server, independently of system proxies.
     urlopen = build_opener(ProxyHandler({})).open
@@ -117,7 +135,7 @@ def main() -> None:
                         with urlopen(url, timeout=1) as response:
                             html = response.read().decode()
                         break
-                    except URLError:
+                    except (URLError, ConnectionResetError):
                         if process.poll() is not None or time.monotonic() > deadline:
                             raise RuntimeError("Test Web UI did not start")
                         time.sleep(0.1)
@@ -157,7 +175,7 @@ def main() -> None:
                 assert "所选 Claude 消息已变化" in failure["error"]
                 assert set(project.iterdir()) == before and source.read_bytes() == fixture
                 connection.close()
-                print(json.dumps({"sdk_commit": "f101a76aed20655fde8e2c67cd1002bd7e700c3a", "cases": reports,
+                print(json.dumps({"sdk_commit": "a1ee24436e8d3e16ef8ae070d48df18142621372", "cases": reports,
                                   "source_unchanged": True, "stale_selection_rejected": True}, indent=2))
             except Exception:
                 log.flush()

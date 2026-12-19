@@ -1,4 +1,4 @@
-//! Antigravity（`agy` CLI 与 Antigravity 桌面端）会话的只读接入。
+//! Antigravity（`agy` CLI 与 Antigravity 桌面端）会话和元数据管理。
 //!
 //! Antigravity 在本机有两套对称的存储根目录，本模块统一成一个 `antigravity` provider：
 //! - **Antigravity CLI (`agy`)**：`~/.gemini/antigravity-cli`
@@ -11,7 +11,9 @@
 //! - `cache/last_conversations.json` / `conversations/<uuid>.db`：工作区路径兜底来源
 //!
 //! 权威对话状态存在 `conversations/<uuid>.db` 的私有 protobuf `step_payload` 中，
-//! `transcript_full.jsonl` 是单向镜像，因此本模块只提供只读查看、搜索与导出。
+//! `transcript_full.jsonl` 是单向镜像。编辑仅涉及注解及摘要索引，正文保持只读。
+
+pub(crate) mod metadata;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -66,12 +68,6 @@ struct SummaryRecord {
     agent_name: String,
     source: String,
     app_data_dir: String,
-}
-
-#[derive(Debug, Clone, Default)]
-struct AnnotationInfo {
-    title: Option<String>,
-    archived: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -414,8 +410,8 @@ fn scan_store(
         let is_subagent = !parent_id.is_empty();
         let resolved_store = resolve_session_store(store, &record);
         let title = pick_non_empty(&[
-            record.title.as_str(),
             annotation.title.as_deref().unwrap_or(""),
+            record.title.as_str(),
             record.preview.as_str(),
         ])
         .map(|value| truncate_title(&value))
@@ -1018,99 +1014,15 @@ fn step_tokens(obj: &Value) -> i64 {
     input.saturating_add(cache).saturating_add(output)
 }
 
-fn read_annotation(root: &Path, id: &str) -> AnnotationInfo {
+fn read_annotation(root: &Path, id: &str) -> metadata::Annotation {
     if !is_safe_id(id) {
-        return AnnotationInfo::default();
+        return metadata::Annotation::default();
     }
     let path = root.join("annotations").join(format!("{id}.pbtxt"));
     let Ok(content) = fs::read_to_string(path) else {
-        return AnnotationInfo::default();
+        return metadata::Annotation::default();
     };
-    parse_pbtxt_annotation(&content)
-}
-
-/// 解析 `annotations/<id>.pbtxt` 中的顶层 `title` 与 `archived` 字段。
-fn parse_pbtxt_annotation(content: &str) -> AnnotationInfo {
-    let mut info = AnnotationInfo::default();
-    let bytes = content.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'{' {
-            depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            depth = depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let _ = parse_pbtxt_string(bytes, &mut i);
-            continue;
-        }
-        if is_ident_start(b) {
-            let start = i;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let key = &content[start..i];
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b':' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if depth == 0 && key == "archived" {
-                    let val_start = i;
-                    while i < bytes.len() && is_ident_char(bytes[i]) {
-                        i += 1;
-                    }
-                    let val = &content[val_start..i];
-                    info.archived = val == "true" || val == "1";
-                } else if depth == 0
-                    && key == "title"
-                    && i < bytes.len()
-                    && (bytes[i] == b'"' || bytes[i] == b'\'')
-                {
-                    let mut combined = String::new();
-                    while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                        combined.push_str(&parse_pbtxt_string(bytes, &mut i));
-                        let mut peek = i;
-                        while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
-                            peek += 1;
-                        }
-                        if peek < bytes.len() && (bytes[peek] == b'"' || bytes[peek] == b'\'') {
-                            i = peek;
-                        } else {
-                            break;
-                        }
-                    }
-                    if !combined.trim().is_empty() {
-                        info.title = Some(combined.trim().to_string());
-                    }
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    info
+    metadata::parse(&content).unwrap_or_default()
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -1121,7 +1033,7 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn parse_pbtxt_string(bytes: &[u8], idx: &mut usize) -> String {
+fn parse_pbtxt_string(bytes: &[u8], idx: &mut usize) -> AppResult<String> {
     let quote = bytes[*idx];
     *idx += 1;
     let mut raw = Vec::new();
@@ -1129,7 +1041,7 @@ fn parse_pbtxt_string(bytes: &[u8], idx: &mut usize) -> String {
         let b = bytes[*idx];
         *idx += 1;
         if b == quote {
-            break;
+            return Ok(String::from_utf8_lossy(&raw).into_owned());
         }
         if b != b'\\' || *idx >= bytes.len() {
             raw.push(b);
@@ -1169,7 +1081,7 @@ fn parse_pbtxt_string(bytes: &[u8], idx: &mut usize) -> String {
             other => raw.push(other),
         }
     }
-    String::from_utf8_lossy(&raw).into_owned()
+    Err(AppError::Other("Antigravity 注解中的字符串未闭合".into()))
 }
 
 // ---------------------------------------------------------------------------

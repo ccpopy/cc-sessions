@@ -92,7 +92,6 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
   const isCursor = provider === "cursor";
   const isAntigravity = provider === "antigravity";
   const supportsArchiveView = isCodex || isOpenCode || isCursor || isAntigravity;
-  const supportsArchiveMutation = isCodex || isOpenCode || isCursor;
   // Cursor 的子会话只随父会话管理，没有独立视图。
   const supportsSubagentView = !isCursor;
   const { index: backupIndex, error: backupIndexError } = useBackupIndex(
@@ -670,14 +669,17 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
   const onArchiveToggle = useCallback(async (s: SessionSummary) => {
     if (!settings) return;
     try {
-      await api.setArchived(
+      await api.setArchived({
         provider,
-        settings.codex_dir,
-        s.id,
-        !s.archived,
-        settings.opencode_dir,
-        settings.cursor_dir,
-      );
+        codexDir: settings.codex_dir,
+        id: s.id,
+        rolloutPath: s.rollout_path,
+        v: !s.archived,
+        opencodeDir: settings.opencode_dir,
+        cursorDir: settings.cursor_dir,
+        antigravityDir: settings.antigravity_dir,
+        antigravityAppDir: settings.antigravity_app_dir,
+      });
       toast.success(s.archived ? "已取消归档" : "已归档");
       await refreshAll(true);
     } catch (e: any) {
@@ -1104,7 +1106,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
             onPreview={onPreview}
             onCopyResume={onCopyResume}
             onRevealCwd={onReveal}
-            onArchiveToggle={supportsArchiveMutation ? onArchiveToggle : undefined}
+            onArchiveToggle={supportsArchiveView ? onArchiveToggle : undefined}
             onBackup={onBackup}
             onDelete={isAntigravity ? undefined : onDelete}
             onClone={isCodex ? onCloneOne : undefined}
@@ -1113,7 +1115,7 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
             onOpenForkSource={isCodex ? onOpenForkSource : undefined}
             onExportMarkdown={setExportTarget}
             onConvert={isOpenCode ? undefined : setConvertTarget}
-            onRename={isAntigravity ? undefined : setRenameTarget}
+            onRename={setRenameTarget}
             onMoveCwd={isCursor || isAntigravity ? undefined : setMoveTarget}
             onSetArchiveOrigin={isCodex ? onSetArchiveOrigin : undefined}
           />
@@ -1189,6 +1191,8 @@ export default function SessionsRoute({ provider = "codex" }: { provider?: Sessi
               claude_dir: settings.claude_dir,
               opencode_dir: settings.opencode_dir,
               cursor_dir: settings.cursor_dir,
+              antigravity_dir: settings.antigravity_dir,
+              antigravity_app_dir: settings.antigravity_app_dir,
               id: renameTarget.id,
               rollout_path: renameTarget.rollout_path,
               title,

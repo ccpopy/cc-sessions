@@ -514,7 +514,7 @@ fn session_action_menu(
     session: SessionSummary,
 ) -> MenuResult<SessionActionResult> {
     if provider == "antigravity" {
-        return readonly_session_action_menu(ctx, provider, session);
+        return antigravity_session_action_menu(ctx, provider, session);
     }
     if matches!(provider, "opencode" | "cursor") {
         return simple_session_action_menu(ctx, provider, session);
@@ -588,8 +588,7 @@ fn session_action_menu(
     }
 }
 
-/// Antigravity 原生库保持不直接修改内容，提供查看、导出 Markdown、单向转换、备份/导出 Bundle 与 CLI 主会话续聊。
-fn readonly_session_action_menu(
+fn antigravity_session_action_menu(
     ctx: &MenuContext,
     provider: &str,
     session: SessionSummary,
@@ -628,6 +627,15 @@ fn readonly_session_action_menu(
         if !session.resume_command.trim().is_empty() {
             println!("7. 显示 resume 命令");
         }
+        println!("r. 重命名");
+        println!(
+            "a. {}",
+            if session.archived {
+                "取消归档"
+            } else {
+                "归档"
+            }
+        );
         println!("8. 返回上一层");
         println!("9. 返回主菜单");
         println!("0. 退出");
@@ -637,6 +645,14 @@ fn readonly_session_action_menu(
             "2" => show_session_meta(provider, &session)?,
             "3" => export_markdown_for_session(provider, &session)?,
             "4" => convert_antigravity_session(ctx, &session)?,
+            "r" => {
+                rename_session(ctx, provider, &session)?;
+                return Ok(SessionActionResult::Refresh);
+            }
+            "a" => {
+                toggle_archived(ctx, provider, &session)?;
+                return Ok(SessionActionResult::Refresh);
+            }
             "5" => create_backup_for_session(ctx, provider, &session)?,
             "6" => export_bundle_for_session(ctx, provider, &session)?,
             "7" if !session.resume_command.trim().is_empty() => {
@@ -1220,10 +1236,11 @@ fn toggle_archived(ctx: &MenuContext, provider: &str, session: &SessionSummary) 
         println!("已取消。");
         return pause().map(|_| ());
     }
-    sessions::set_archived_with_dirs(
+    sessions::set_archived_with_locator(
         Some(provider.to_string()),
         ctx.dirs(),
         session.id.clone(),
+        Some(session.rollout_path.clone()),
         target,
         &ctx.family_lock,
     )

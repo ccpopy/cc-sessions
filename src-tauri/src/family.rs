@@ -195,12 +195,52 @@ pub fn append_branch(
     Ok(())
 }
 
-/// 严格解析 session 所属 family，供删除等破坏性操作在写入前校验引用完整性。
+/// 严格解析 session 所属 family，保留对旧数据重复 active 标记的诊断。
 ///
 /// `index` 与 `families[*].chain` 必须双向一致；任一侧单独存在、同一分支出现在
 /// 多个 family、或目标 family 的 `active_id`/分支状态无效时都会显式报错。
 /// 完全不属于任何 family 的普通会话返回 `Ok(None)`。
 pub fn resolve_family_id_strict(
+    store: &FamilyStore,
+    session_id: &str,
+) -> AppResult<Option<String>> {
+    let Some(family_id) = resolve_validated_membership(store, session_id)? else {
+        return Ok(None);
+    };
+    let family = &store.families[&family_id];
+    if let Some(branch) = family.chain.iter().find(|branch| {
+        branch.id != family.active_id && matches!(branch.status, BranchStatus::Active)
+    }) {
+        return Err(inconsistent_family(format!(
+            "family {family_id} 的非 active_id 分支 {} 仍标记为 active",
+            branch.id
+        )));
+    }
+    Ok(Some(family_id))
+}
+
+/// 只在双向索引和当前分支均有效时纠正旧分支角色，由本次操作一并保存。
+/// 分支角色与 rollout 是否归档相互独立，不能据此移动文件或重置校验信息。
+pub(crate) fn resolve_family_id_for_mutation(
+    store: &mut FamilyStore,
+    session_id: &str,
+) -> AppResult<Option<String>> {
+    let Some(family_id) = resolve_validated_membership(store, session_id)? else {
+        return Ok(None);
+    };
+    let family = store
+        .families
+        .get_mut(&family_id)
+        .expect("validated family");
+    for branch in &mut family.chain {
+        if branch.id != family.active_id && matches!(branch.status, BranchStatus::Active) {
+            branch.status = BranchStatus::Archived;
+        }
+    }
+    Ok(Some(family_id))
+}
+
+fn resolve_validated_membership(
     store: &FamilyStore,
     session_id: &str,
 ) -> AppResult<Option<String>> {
@@ -250,19 +290,25 @@ pub fn remove_non_active_branch(
     family_id: &str,
     branch_id: &str,
 ) -> AppResult<FamilyBranch> {
-    let resolved_family_id = resolve_family_id_strict(store, branch_id)?.ok_or_else(|| {
-        AppError::NotFound(format!("branch not found in family store: {branch_id}"))
-    })?;
+    let resolved_family_id =
+        resolve_family_id_for_mutation(store, branch_id)?.ok_or_else(|| {
+            AppError::NotFound(format!("branch not found in family store: {branch_id}"))
+        })?;
     if resolved_family_id != family_id {
         return Err(inconsistent_family(format!(
             "分支 {branch_id} 属于 family {resolved_family_id}，请求却指定了 {family_id}"
         )));
     }
+    remove_validated_branch(store, family_id, branch_id)
+}
 
-    let family = store
-        .families
-        .get(family_id)
-        .ok_or_else(|| AppError::NotFound(format!("family not found: {family_id}")))?;
+/// 批量删除已在同一把锁内校验所有目标，直接应用去重后的分支计划。
+pub(crate) fn remove_validated_branch(
+    store: &mut FamilyStore,
+    family_id: &str,
+    branch_id: &str,
+) -> AppResult<FamilyBranch> {
+    let family = store.families.get_mut(family_id).expect("validated family");
     if family.active_id == branch_id {
         return Err(AppError::Other(format!(
             "不能单独删除 active 分支 {branch_id}，请删除整个 family 或先切换分支"
@@ -272,24 +318,10 @@ pub fn remove_non_active_branch(
         .chain
         .iter()
         .position(|branch| branch.id == branch_id)
-        .ok_or_else(|| {
-            AppError::NotFound(format!("branch not in family {family_id}: {branch_id}"))
-        })?;
-
-    let family = store
-        .families
-        .get_mut(family_id)
-        .ok_or_else(|| AppError::NotFound(format!("family not found: {family_id}")))?;
+        .expect("validated branch");
     let removed = family.chain.remove(position);
     if family.root_id == branch_id {
-        family.root_id = family
-            .chain
-            .first()
-            .ok_or_else(|| {
-                inconsistent_family(format!("family {family_id} 删除分支后 chain 为空"))
-            })?
-            .id
-            .clone();
+        family.root_id = family.chain[0].id.clone();
     }
     family.updated_at = now_iso();
     store.index.remove(branch_id);
@@ -310,6 +342,21 @@ pub fn update_manual_archive_metadata(
     let Some(family_id) = resolve_family_id_strict(store, session_id)? else {
         return Ok(false);
     };
+    let family = store
+        .families
+        .get_mut(&family_id)
+        .expect("validated family");
+    record_manual_archive(family, codex_dir, session_id, archived, rollout_path)?;
+    Ok(true)
+}
+
+pub(crate) fn record_manual_archive(
+    family: &mut Family,
+    codex_dir: &Path,
+    session_id: &str,
+    archived: bool,
+    rollout_path: &Path,
+) -> AppResult<Option<String>> {
     let integrity = if archived {
         let absolute_path = if rollout_path.is_absolute() {
             rollout_path.to_path_buf()
@@ -322,32 +369,15 @@ pub fn update_manual_archive_metadata(
         None
     };
 
-    let family = store
-        .families
-        .get_mut(&family_id)
-        .ok_or_else(|| AppError::NotFound(format!("family not found: {family_id}")))?;
     let branch = family
         .chain
         .iter_mut()
         .find(|branch| branch.id == session_id)
-        .ok_or_else(|| {
-            inconsistent_family(format!(
-                "index 指向 family {family_id}，但分支 {session_id} 不在 chain 中"
-            ))
-        })?;
-    match integrity {
-        Some((sha256, line_count)) => {
-            branch.sha256 = Some(sha256);
-            branch.line_count = Some(line_count);
-        }
-        None => {
-            branch.sha256 = None;
-            branch.line_count = None;
-        }
-    }
+        .expect("validated branch");
+    (branch.sha256, branch.line_count) = integrity.unzip();
     branch.archive_origin = None;
     family.updated_at = now_iso();
-    Ok(true)
+    Ok(branch.sha256.clone())
 }
 
 fn family_ids_containing_session(store: &FamilyStore, session_id: &str) -> AppResult<Vec<String>> {
@@ -438,14 +468,6 @@ fn validate_active_branch(family_id: &str, family: &Family) -> AppResult<()> {
         return Err(inconsistent_family(format!(
             "family {family_id} 的 active_id {} 状态不是 active",
             family.active_id
-        )));
-    }
-    if let Some(branch) = family.chain.iter().find(|branch| {
-        branch.id != family.active_id && matches!(branch.status, BranchStatus::Active)
-    }) {
-        return Err(inconsistent_family(format!(
-            "family {family_id} 的非 active_id 分支 {} 仍标记为 active",
-            branch.id
         )));
     }
     Ok(())
@@ -1327,6 +1349,19 @@ mod tests {
         let error = resolve_family_id_strict(&dangling_active, "active-a")
             .expect_err("a dangling active_id must fail before destructive work");
         assert!(error.to_string().contains("active_id"));
+        assert!(resolve_family_id_for_mutation(&mut dangling_active, "history-a").is_err());
+        let mut inactive = two_branch_store();
+        let chain = &mut inactive.families.get_mut("family-a").unwrap().chain;
+        for branch in chain {
+            branch.status = if branch.id == "active-a" {
+                BranchStatus::Archived
+            } else {
+                BranchStatus::Active
+            };
+        }
+        let before = serde_json::to_vec(&inactive).unwrap();
+        assert!(resolve_family_id_for_mutation(&mut inactive, "history-a").is_err());
+        assert_eq!(serde_json::to_vec(&inactive).unwrap(), before);
     }
 
     #[test]

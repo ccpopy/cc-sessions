@@ -1023,18 +1023,16 @@ fn opencode_embedded_result(state: &Value) -> Option<ToolResult> {
     let status = state.get("status").and_then(Value::as_str).unwrap_or("");
     let is_error = matches!(status, "error" | "failed" | "cancelled")
         || state.get("error").is_some_and(|value| !value.is_null());
-    let output = if is_error {
-        state
-            .get("error")
-            .filter(|value| value_has_display_text(value))
-            .or_else(|| state.get("output"))
+    let fields = if is_error {
+        ["error", "output", "content"]
     } else {
-        state
-            .get("output")
-            .filter(|value| value_has_display_text(value))
-            .or_else(|| state.get("error"))
-    }
-    .unwrap_or(&Value::Null);
+        ["output", "content", "error"]
+    };
+    let output = fields
+        .iter()
+        .filter_map(|key| state.get(*key))
+        .find(|value| value_has_display_text(value) || value_has_image(value))
+        .unwrap_or(&Value::Null);
     let (text, truncated) = limited_output_text(output);
     let has_image = value_has_image(output);
     (!text.is_empty() || has_image || !status.is_empty()).then(|| ToolResult {
@@ -3201,6 +3199,17 @@ mod tests {
         assert!(markdown.contains("OpenCode output"));
         assert!(markdown.contains("Cursor output"));
         assert_eq!(markdown.matches("OpenCode output").count(), 1);
+    }
+
+    #[test]
+    fn opencode_v2_tool_content_is_exported() {
+        let result = opencode_embedded_result(&json!({
+            "status": "completed",
+            "content": [{"type":"text","text":"Result-cc080"}]
+        }))
+        .unwrap();
+        assert_eq!(result.text, "Result-cc080");
+        assert!(!result.is_error);
     }
 
     #[test]

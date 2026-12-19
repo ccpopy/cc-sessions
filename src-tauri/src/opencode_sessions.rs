@@ -210,7 +210,13 @@ fn parse_session_model_column(raw: &str) -> Option<String> {
         return None;
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        return extract_model_from_value(&value);
+        return value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| extract_model_from_value(&value));
     }
     Some(trimmed.to_string())
 }
@@ -294,23 +300,83 @@ pub fn preview_meta(locator: &str) -> AppResult<SessionMetaBrief> {
     )))
 }
 
-pub fn set_archived(data_dir: &Path, id: &str, archived: bool) -> AppResult<()> {
-    let connection = open_writable(&database_path(data_dir))?;
-    let ts = archived.then(current_millis);
-    let mut changed = 0usize;
+pub(crate) fn session_table_for_id(
+    connection: &Connection,
+    id: &str,
+) -> AppResult<Option<&'static str>> {
+    let mut found = None;
     for table in ["session", "session_v2"] {
-        if table_exists(&connection, table)?
-            && table_column_names(&connection, table)?.contains("time_archived")
+        if table_exists(connection, table)?
+            && connection.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"),
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+            && found.replace(table).is_some()
         {
-            changed += connection.execute(
-                &format!("UPDATE {table} SET time_archived = ?1 WHERE id = ?2"),
-                params![ts, id],
-            )?;
+            return Err(AppError::Other(format!(
+                "OpenCode 新旧会话表同时包含 {id}，无法确定归属"
+            )));
         }
     }
-    if changed == 0 {
-        return Err(AppError::NotFound(format!("OpenCode 会话不存在: {id}")));
+    Ok(found)
+}
+
+pub(crate) fn descendant_session_ids(
+    connection: &Connection,
+    table: &str,
+    session_id: &str,
+) -> AppResult<Vec<String>> {
+    if !table_column_names(connection, table)?.contains("parent_id") {
+        return Ok(vec![session_id.to_string()]);
     }
+    let mut statement = connection.prepare(&format!(
+        "WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM {table} WHERE id = ?1
+            UNION
+            SELECT child.id FROM {table} child JOIN descendants parent ON child.parent_id = parent.id
+         ) SELECT id FROM descendants",
+    ))?;
+    let rows = statement.query_map([session_id], |row| row.get::<_, String>(0))?;
+    let ids = rows.collect::<Result<Vec<_>, _>>()?;
+    let other = if table == "session" {
+        "session_v2"
+    } else {
+        "session"
+    };
+    if table_exists(connection, other)? {
+        let mut check = connection.prepare(&format!("SELECT 1 FROM {other} WHERE id=?1"))?;
+        for id in &ids {
+            if check.exists([id])? {
+                return Err(AppError::Other(format!(
+                    "OpenCode 新旧会话表同时包含 {id}，无法确定归属"
+                )));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn update_session_field(
+    data_dir: &Path,
+    id: &str,
+    field: &str,
+    value: impl rusqlite::ToSql,
+) -> AppResult<u32> {
+    let mut db = open_writable(&database_path(data_dir))?;
+    let transaction = db.transaction()?;
+    let table = session_table_for_id(&transaction, id)?
+        .ok_or_else(|| AppError::NotFound(format!("OpenCode 会话不存在: {id}")))?;
+    let changed = transaction.execute(
+        &format!("UPDATE {table} SET {field} = ?1 WHERE id = ?2"),
+        params![value, id],
+    )?;
+    transaction.commit()?;
+    Ok(changed as u32)
+}
+
+pub fn set_archived(data_dir: &Path, id: &str, archived: bool) -> AppResult<()> {
+    update_session_field(data_dir, id, "time_archived", archived.then(current_millis))?;
     Ok(())
 }
 
@@ -322,22 +388,7 @@ pub fn rename_session(data_dir: &Path, id: &str, title: &str) -> AppResult<u32> 
     if title.chars().count() > 120 {
         return Err(AppError::Other("会话名称过长（最多 120 个字符）".into()));
     }
-    let connection = open_writable(&database_path(data_dir))?;
-    let mut changed = 0usize;
-    for table in ["session", "session_v2"] {
-        if table_exists(&connection, table)?
-            && table_column_names(&connection, table)?.contains("title")
-        {
-            changed += connection.execute(
-                &format!("UPDATE {table} SET title = ?1 WHERE id = ?2"),
-                params![title, id],
-            )?;
-        }
-    }
-    if changed == 0 {
-        return Err(AppError::NotFound(format!("OpenCode 会话不存在: {id}")));
-    }
-    Ok(changed as u32)
+    update_session_field(data_dir, id, "title", title)
 }
 
 pub fn delete_session(data_dir: &Path, id: &str) -> AppResult<DeleteResult> {
@@ -345,41 +396,7 @@ pub fn delete_session(data_dir: &Path, id: &str) -> AppResult<DeleteResult> {
     let mut connection = open_writable(&db)?;
     connection.execute_batch("PRAGMA foreign_keys = ON")?;
     let transaction = connection.transaction()?;
-    let has_session = table_exists(&transaction, "session")?;
-    let has_session_v2 = table_exists(&transaction, "session_v2")?;
-    let mut descendant_ids = Vec::new();
-    let mut seen_descendants = HashSet::new();
-    for (table, exists) in [("session", has_session), ("session_v2", has_session_v2)] {
-        if !exists {
-            continue;
-        }
-        let columns = table_column_names(&transaction, table)?;
-        let ids = if columns.contains("parent_id") {
-            let mut statement = transaction.prepare(&format!(
-                "WITH RECURSIVE descendants(id) AS (
-                    SELECT id FROM {table} WHERE id = ?1
-                    UNION
-                    SELECT child.id
-                    FROM {table} child
-                    JOIN descendants parent ON child.parent_id = parent.id
-                 )
-                 SELECT id FROM descendants"
-            ))?;
-            let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut statement =
-                transaction.prepare(&format!("SELECT id FROM {table} WHERE id = ?1"))?;
-            let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for item in ids {
-            if seen_descendants.insert(item.clone()) {
-                descendant_ids.push(item);
-            }
-        }
-    }
-    if descendant_ids.is_empty() {
+    let Some(table) = session_table_for_id(&transaction, id)? else {
         return Ok(DeleteResult {
             id: id.into(),
             rollout_path: None,
@@ -396,11 +413,13 @@ pub fn delete_session(data_dir: &Path, id: &str) -> AppResult<DeleteResult> {
             ok: true,
             error: None,
         });
-    }
+    };
+    let descendant_ids = descendant_session_ids(&transaction, table, id)?;
 
     let has_message = table_exists(&transaction, "message")?;
     let has_part = table_exists(&transaction, "part")?;
     let has_session_message = table_exists(&transaction, "session_message")?;
+    let has_session_part = table_exists(&transaction, "session_part")?;
     let has_session_input = table_exists(&transaction, "session_input")?;
     let has_session_entry = table_exists(&transaction, "session_entry")?;
     let has_event = table_exists(&transaction, "event")?;
@@ -422,6 +441,7 @@ pub fn delete_session(data_dir: &Path, id: &str) -> AppResult<DeleteResult> {
             )?);
         }
         for (table, exists) in [
+            ("session_part", has_session_part),
             ("session_message", has_session_message),
             ("session_input", has_session_input),
             ("session_entry", has_session_entry),
@@ -456,17 +476,10 @@ pub fn delete_session(data_dir: &Path, id: &str) -> AppResult<DeleteResult> {
 
     let mut deleted = 0u32;
     for descendant_id in descendant_ids.iter().rev() {
-        if has_session {
-            deleted = deleted.saturating_add(
-                transaction.execute("DELETE FROM session WHERE id = ?1", [descendant_id])? as u32,
-            );
-        }
-        if has_session_v2 {
-            deleted = deleted.saturating_add(
-                transaction.execute("DELETE FROM session_v2 WHERE id = ?1", [descendant_id])?
-                    as u32,
-            );
-        }
+        deleted = deleted.saturating_add(transaction.execute(
+            &format!("DELETE FROM {table} WHERE id = ?1"),
+            [descendant_id],
+        )? as u32);
     }
     transaction.commit()?;
 
@@ -579,6 +592,17 @@ fn load_session_details(connection: &Connection) -> AppResult<HashMap<String, Se
     }
     if table_exists(connection, "session_message")? {
         load_v2_session_details(connection, &mut details)?;
+        if table_exists(connection, "session_part")? {
+            let mut sizes = connection.prepare(
+                "SELECT session_id, SUM(octet_length(data)) FROM session_part GROUP BY session_id",
+            )?;
+            let mut rows = sizes.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(detail) = details.get_mut(&row.get::<_, String>(0)?) {
+                    detail.bytes = detail.bytes.saturating_add(row.get::<_, u64>(1)?);
+                }
+            }
+        }
     }
     Ok(details)
 }
@@ -770,6 +794,14 @@ fn load_v2_preview_page(
     limit: usize,
 ) -> AppResult<Vec<PreviewEvent>> {
     let columns = table_column_names(connection, "session_message")?;
+    // OpenCode 2.6 的新回复按 ordinal 分块；导入的旧会话仍可能将 content 内嵌在消息中。
+    let mut parts = if table_exists(connection, "session_part")? {
+        Some(connection.prepare(
+            "SELECT data FROM session_part WHERE session_id=?1 AND message_id=?2 ORDER BY ordinal",
+        )?)
+    } else {
+        None
+    };
     let id_expr = if columns.contains("id") {
         "id"
     } else {
@@ -818,9 +850,30 @@ fn load_v2_preview_page(
             c.sql_rows += 1;
             c.read_bytes += data.len() as u64;
         });
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
+        if let Some(parts) = parts
+            .as_mut()
+            .filter(|_| row_type.as_deref() == Some("assistant"))
+        {
+            let mut rows = parts.query([session_id, &msg_id])?;
+            let mut blocks = Vec::new();
+            while let Some(row) = rows.next()? {
+                let data: String = row.get(0)?;
+                crate::operation_metrics::record(|c| {
+                    c.sql_rows += 1;
+                    c.read_bytes += data.len() as u64;
+                });
+                blocks.push(serde_json::from_str(&data)?);
+            }
+            if !blocks.is_empty() {
+                let object = value.as_object_mut().ok_or_else(|| {
+                    AppError::Other(format!("OpenCode 消息 {msg_id} 缺少正文对象"))
+                })?;
+                object.insert("content".into(), Value::Array(blocks));
+            }
+        }
         let raw_events = v2_session_message_to_raw_events(
             session_id,
             &msg_id,
@@ -1152,8 +1205,8 @@ fn opencode_part_to_preview_raw(
         }
         "tool" => json!({
             "type":"tool_use",
-            "id":part.get("callID").cloned().unwrap_or(Value::Null),
-            "name":part.get("tool").cloned().unwrap_or(Value::String("tool".into())),
+            "id":part.get("callID").or_else(|| part.get("id")).cloned().unwrap_or(Value::Null),
+            "name":part.get("tool").or_else(|| part.get("name")).cloned().unwrap_or(Value::String("tool".into())),
             "input":part.get("state").and_then(|state| state.get("input")).cloned().unwrap_or(Value::Null),
             "state":part.get("state").cloned().unwrap_or(Value::Null)
         }),
@@ -1547,6 +1600,49 @@ mod tests {
 
         fs::remove_dir_all(root).ok();
         Ok(())
+    }
+
+    #[test]
+    fn opencode_split_parts_preserve_order_tool_identity_paging_and_size() -> AppResult<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+               CREATE TABLE session_part (message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT,PRIMARY KEY(message_id,ordinal));
+               INSERT INTO session_message VALUES
+                 ('msg_q','ses_1','user',1,1000,'{"text":"Question"}'),
+                 ('msg_a','ses_1','assistant',2,2000,'{"model":{"id":"model-v2"},"content":[]}'),
+                 ('msg_b','ses_1','assistant',3,3000,'{"content":[{"type":"text","text":"Inline"}]}');
+               INSERT INTO session_part VALUES
+                 ('msg_a','ses_1',2,'text','{"type":"text","text":"Answer"}'),
+                 ('msg_a','ses_1',1,'tool','{"type":"tool","id":"call-a","name":"read","state":{"status":"completed","input":{},"content":[{"type":"text","text":"Result"}]}}'),
+                 ('msg_a','ses_1',0,'reasoning','{"type":"reasoning","text":"Thinking"}'),
+                 ('msg_a','ses_2',3,'text','{"type":"text","text":"Other"}');"#,
+        )?;
+        let events = load_preview_events(&db, "ses_1")?;
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[1].text_summary, "Thinking");
+        assert_eq!(events[2].raw["message"]["content"][0]["name"], "read");
+        assert_eq!(events[2].raw["message"]["content"][0]["id"], "call-a");
+        assert_eq!(events[3].text_summary, "Answer");
+        assert_eq!(events[4].text_summary, "Inline");
+        let page = load_preview_page(&db, "ses_1", 2, 2)?;
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[1].raw, events[3].raw);
+        let details = load_session_details(&db)?;
+        let expected: u64 = db.query_row(
+            "SELECT (SELECT sum(octet_length(data)) FROM session_message)+(SELECT sum(octet_length(data)) FROM session_part WHERE session_id='ses_1')",
+            [],|r|r.get(0))?;
+        assert_eq!(details["ses_1"].bytes, expected);
+        assert_eq!(details["ses_1"].model.as_deref(), Some("model-v2"));
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_v2_session_model_does_not_require_messages() {
+        assert_eq!(
+            parse_session_model_column(r#"{"id":"test-model","providerID":"test"}"#).as_deref(),
+            Some("test-model")
+        );
     }
 
     #[test]

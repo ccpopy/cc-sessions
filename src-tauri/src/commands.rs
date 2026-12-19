@@ -1333,16 +1333,27 @@ pub async fn set_archived(
     claude_dir: Option<String>,
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
+    antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     id: String,
+    rollout_path: Option<String>,
     v: bool,
     lock: SharedLock<'_>,
 ) -> AppResult<()> {
     let lock = lock.inner().clone();
     run_blocking(move || {
-        crate::sessions::set_archived_with_dirs(
+        crate::sessions::set_archived_with_locator(
             provider,
-            provider_dirs(codex_dir, claude_dir, opencode_dir, cursor_dir),
+            provider_dirs_with_antigravity(
+                codex_dir,
+                claude_dir,
+                opencode_dir,
+                cursor_dir,
+                antigravity_dir,
+                antigravity_app_dir,
+            ),
             id,
+            rollout_path,
             v,
             &lock,
         )
@@ -1405,6 +1416,8 @@ pub async fn rename_session(
     claude_dir: Option<String>,
     opencode_dir: Option<String>,
     cursor_dir: Option<String>,
+    antigravity_dir: Option<String>,
+    antigravity_app_dir: Option<String>,
     id: String,
     rollout_path: Option<String>,
     title: String,
@@ -1414,7 +1427,14 @@ pub async fn rename_session(
     run_blocking(move || {
         crate::sessions::rename_session_with_dirs(
             provider,
-            provider_dirs(codex_dir, claude_dir, opencode_dir, cursor_dir),
+            provider_dirs_with_antigravity(
+                codex_dir,
+                claude_dir,
+                opencode_dir,
+                cursor_dir,
+                antigravity_dir,
+                antigravity_app_dir,
+            ),
             id,
             rollout_path,
             title,

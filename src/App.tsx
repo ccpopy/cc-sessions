@@ -27,7 +27,7 @@ export default function App() {
   const toggleTheme = useTheme((s) => s.toggle);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const defaultProvider = webuiDefaultProvider();
-  // OpenCode 与 Antigravity 没有修复页（Antigravity 仅只读会话页），落回 Codex；其余 provider 都有自己的。
+  // OpenCode 与 Antigravity 暂无修复页，落回 Codex。
   const defaultRepairProvider =
     defaultProvider === "opencode" || defaultProvider === "antigravity" ? "codex" : defaultProvider;
   const defaultSessionsPath = `/${defaultProvider}/sessions`;

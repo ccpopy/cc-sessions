@@ -1725,7 +1725,7 @@ fn prune_orphan_entries_locked(
             )?;
         desktop_restart_required |= outcomes
             .iter()
-            .any(|outcome| outcome.result.desktop_restart_required);
+            .any(|outcome| outcome.desktop_restart_required);
     }
 
     let mut index_removed = 0u32;
@@ -6443,30 +6443,14 @@ fn delete_family_branch_locked(
 ) -> AppResult<crate::models::DeleteResult> {
     let codex = PathBuf::from(&codex_dir);
     let mut store = family::load(&codex)?;
-    let family = store
-        .families
-        .get(&family_id)
-        .cloned()
-        .ok_or_else(|| AppError::NotFound(format!("family: {}", family_id)))?;
-    if family.active_id == branch_id {
-        return Err(AppError::Other(
-            "不能删除当前 active 分支，请先切换到其他分支".into(),
-        ));
-    }
-    if !family.chain.iter().any(|b| b.id == branch_id) {
-        return Err(AppError::NotFound(format!(
-            "branch not in family {}: {}",
-            family_id, branch_id
-        )));
-    }
-
-    // sessions 层按数据库、活动/归档 rollout、session_index 三处事实做完整清理与复核。
-    let outcome = crate::sessions::delete_codex_artifacts(&codex, &branch_id)?;
-    if outcome.structurally_removed {
-        family::remove_non_active_branch(&mut store, &family_id, &branch_id)?;
-        family::save(&codex, &store)?;
-    }
-    Ok(outcome.result)
+    family::remove_non_active_branch(&mut store, &family_id, &branch_id)?;
+    crate::sessions::codex_delete::delete_codex_artifacts_batch_with_family_store(
+        &codex,
+        &[branch_id],
+        Some(&store),
+    )?
+    .pop()
+    .ok_or_else(|| AppError::Other("Codex 删除未返回结果".into()))
 }
 
 /// 读取每个非 active 分支相对当前 active 分支的可同步状态。

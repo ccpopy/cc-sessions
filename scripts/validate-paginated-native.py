@@ -73,7 +73,10 @@ def main():
     args = parser.parse_args()
     binary = args.codex.resolve()
     version = subprocess.check_output([str(binary), '--version'], text=True).strip()
-    assert version in ('codex-cli 0.155.0-alpha.16', 'codex-cli 0.158.0-alpha.2.1'), f'Unverified native version: {version}'
+    assert version in (
+        'codex-cli 0.155.0-alpha.16', 'codex-cli 0.158.0-alpha.2.1',
+        'codex-cli 0.172.0', 'codex-cli 0.179.0',
+    ), f'Unverified native version: {version}'
     home = args.output.resolve()
     home.mkdir(parents=True, exist_ok=False)
     native = Native(binary, home)

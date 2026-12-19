@@ -62,6 +62,51 @@ const { useSettings } = await import("../stores/settings");
 const { MemoryRouter } = await import("react-router-dom");
 const { TooltipProvider } = await import("../components/ui/tooltip");
 const { toast } = await import("sonner");
+
+test("Antigravity changes target the displayed copy and hide destructive actions", async (t) => {
+    const provider = "antigravity";
+    const dirs = { codex_dir: "fixture", claude_dir: "fixture", opencode_dir: "fixture", cursor_dir: "fixture", antigravity_dir: "agy-cli", antigravity_app_dir: "agy-app", backup_dir: "" };
+    useSettings.setState({ settings: dirs as any });
+    const session = { provider, id: "same-id", rollout_path: "antigravity:app-copy", cwd: "/fixture", cwd_display: "fixture", title: "First", first_user_message: "Example", source: "app", created_at: Date.now(), updated_at: Date.now(), archived: false, rollout_bytes: 100, logs_count: 4, tokens_used: 0, resume_command: "" };
+    t.mock.method(api, "listSessions", async () => [session]);
+    t.mock.method(toast, "success", () => 1);
+    const rename = t.mock.method(api, "renameSession", async () => 1);
+    const archive = t.mock.method(api, "setArchived", async () => {});
+    const root = createRoot(document.getElementById("root")!);
+    const button = (text: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === text)!;
+    try {
+        await act(async () => root.render(<MemoryRouter initialEntries={["/antigravity/sessions"]}><TooltipProvider><SessionsRoute provider={provider}/></TooltipProvider></MemoryRouter>));
+        await act(async () => { await new Promise(r => setTimeout(r, 250)); });
+        assert.ok(button("重命名"), document.body.textContent || "");
+        assert.equal(button("完整 Fork"), undefined);
+        await act(async () => button("重命名").click());
+        const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(input, "New");
+            input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+        });
+        await act(async () => button("保存").click());
+        assert.deepEqual(rename.mock.calls[0].arguments[0], {
+            provider, codex_dir: "fixture", claude_dir: "fixture", opencode_dir: "fixture", cursor_dir: "fixture",
+            antigravity_dir: "agy-cli", antigravity_app_dir: "agy-app",
+            id: session.id, rollout_path: session.rollout_path, title: "New",
+        });
+        await act(async () => {
+            document.querySelector('[aria-label="更多操作"]')!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        });
+        const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+        assert.ok(!items.some(item => /删除|移动工作目录/.test(item.textContent || "")));
+        await act(async () => items.find(item => item.textContent?.trim() === "归档")!.click());
+        assert.deepEqual(archive.mock.calls[0].arguments[0], {
+            provider, codexDir: "fixture", opencodeDir: "fixture", cursorDir: "fixture",
+            antigravityDir: "agy-cli", antigravityAppDir: "agy-app",
+            id: session.id, rolloutPath: session.rollout_path, v: true,
+        });
+    } finally {
+        await act(async () => root.unmount());
+    }
+});
+
 for (const provider of ["codex", "claude", "opencode"] as const)
     test(`${provider}: direct copy, repeat prevention, busy error and retry`, async (t) => {
         useSettings.setState({ settings: { codex_dir: "fixture", claude_dir: "fixture", opencode_dir: "fixture", backup_dir: "" } as any });

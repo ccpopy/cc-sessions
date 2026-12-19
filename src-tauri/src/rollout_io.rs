@@ -516,7 +516,7 @@ mod tests {
         let packed = compress(&plain, &legacy())?;
         fixture.record(&plain)?;
         let outcome = sessions::delete_codex_artifacts(&fixture.0, ID)?;
-        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(outcome.ok, "{:?}", outcome.error);
         assert!(!plain.exists());
         assert!(!packed.exists());
         Ok(())

@@ -111,7 +111,7 @@ fn sidecar_sqlite_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn validate_db_paths(root: &Path, db: &Path) -> AppResult<bool> {
+pub(crate) fn validate_db_paths(root: &Path, db: &Path) -> AppResult<bool> {
     let exists =
         path_safety::validate_descendant(root, db, EntryKind::File, true, "Antigravity 数据库")?;
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -252,7 +252,7 @@ fn table_exists(conn: &Connection, name: &str) -> AppResult<bool> {
     )?)
 }
 
-fn table_columns(conn: &Connection, table: &str) -> AppResult<Vec<String>> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> AppResult<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -622,10 +622,10 @@ fn check_db_not_busy(db_path: &Path) -> AppResult<()> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_millis(200))?;
     conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-        .map_err(import_db_error)
+        .map_err(db_write_error)
 }
 
-fn import_db_error(error: rusqlite::Error) -> AppError {
+pub(crate) fn db_write_error(error: rusqlite::Error) -> AppError {
     match error {
         rusqlite::Error::SqliteFailure(err, _)
             if matches!(err.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) =>
@@ -874,7 +874,7 @@ pub fn import_session_assets(
             conn.busy_timeout(Duration::from_secs(3))?;
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(import_db_error)?;
+                .map_err(db_write_error)?;
             write_summary(&tx, snapshot, original_summary, overwrite, project_mappings)?;
             Some(tx)
         } else {
@@ -901,7 +901,7 @@ pub fn import_session_assets(
             }
         }
         if let Some(tx) = transaction {
-            tx.commit().map_err(import_db_error)?;
+            tx.commit().map_err(db_write_error)?;
         }
         Ok(())
     })();
@@ -1170,6 +1170,185 @@ mod tests {
             antigravity_app_dir: Some(path.join("unused-app").to_string_lossy().into_owned()),
             ..ProviderDirs::default()
         }
+    }
+
+    #[test]
+    fn antigravity_annotation_only_session_rejects_oversized_titles_and_can_be_reopened(
+    ) -> AppResult<()> {
+        let tmp = TestDir::new("metadata-local");
+        let root = &tmp.path;
+        let logs = root.join("brain/sample/.system_generated/logs");
+        fs::create_dir_all(&logs)?;
+        fs::write(
+            logs.join("transcript.jsonl"),
+            r#"{"step_index":0,"type":"USER_INPUT","content":"example"}"#,
+        )?;
+        let dirs = fixture_dirs(root);
+        let lock = crate::family::FamilyLock::default();
+        let rename = |title: String| {
+            crate::sessions::rename_session_with_dirs(
+                Some("antigravity".into()),
+                dirs.clone(),
+                "sample".into(),
+                None,
+                title,
+                &lock,
+            )
+        };
+        let path = root.join("annotations/sample.pbtxt");
+        assert!(rename("题".repeat(121)).is_err());
+        assert!(!path.exists());
+        let title = "示例 🗂️";
+        rename(title.into())?;
+        crate::sessions::set_archived_with_dirs(
+            Some("antigravity".into()),
+            dirs,
+            "sample".into(),
+            true,
+            &lock,
+        )?;
+        let sessions = crate::antigravity_sessions::list_sessions(root, &root.join("unused-app"))?;
+        assert_eq!(sessions[0].title, title);
+        assert!(sessions[0].archived);
+        assert!(!root.join("conversation_summaries.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_metadata_updates_annotations_summary_and_search_header_only() -> AppResult<()> {
+        let tmp = TestDir::new("metadata");
+        let root = &tmp.path;
+        let id = "sample";
+        let blob = seed_antigravity_root(root, id, "cli");
+        let path = root.join("annotations/sample.pbtxt");
+        let extra =
+            r#"other:{title:"nested" archived:true} last_user_view_time:{seconds:12} # untouched"#;
+        fs::write(&path, format!("title:\"old\" \" title\" {extra}\n"))?;
+        let db = Connection::open(root.join("conversation_summaries.db"))?;
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED,chunk_index UNINDEXED,title,archived UNINDEXED);
+             INSERT INTO conversations_fts VALUES ('sample',-1,'old',0), ('sample',0,'',0), ('other',-1,'other',0);"
+        )?;
+        let dirs = fixture_dirs(root);
+        let lock = crate::family::FamilyLock::default();
+        let provider = Some("antigravity".to_string());
+        let title = r#"项目 "alpha" \ 新标题"#;
+        let transcript = root.join("brain/sample/.system_generated/logs/transcript_full.jsonl");
+        let before = fs::read(&transcript)?;
+        assert_eq!(
+            crate::sessions::rename_session_with_dirs(
+                provider.clone(),
+                dirs.clone(),
+                id.into(),
+                None,
+                title.into(),
+                &lock,
+            )?,
+            1
+        );
+        for archived in [true, false] {
+            crate::sessions::set_archived_with_dirs(
+                provider.clone(),
+                dirs.clone(),
+                id.into(),
+                archived,
+                &lock,
+            )?;
+            let sessions =
+                crate::antigravity_sessions::list_sessions(root, &root.join("unused-app"))?;
+            assert_eq!(sessions[0].title, title);
+            assert_eq!(sessions[0].archived, archived);
+            let annotation = fs::read_to_string(&path)?;
+            assert!(annotation.contains(extra));
+            assert_eq!(annotation.matches("archival_status_timestamp").count(), 1);
+            assert_eq!(annotation.matches("archived:").count(), 2);
+            let fts_header = db.query_row("SELECT title,archived FROM conversations_fts WHERE conversation_id='sample' AND chunk_index=-1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?;
+            assert_eq!(fts_header, (title.into(), archived));
+            assert_eq!(db.query_row("SELECT count(*) FROM conversations_fts WHERE (title='other' OR title='') AND archived=0",[],|r|r.get::<_,i64>(0))?,2);
+        }
+        assert_eq!(db.query_row("SELECT title,raw_summary FROM conversation_summaries WHERE conversation_id='sample'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?)))?,(title.into(),blob));
+        assert_eq!(fs::read(transcript)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_metadata_selects_only_the_listed_app_copy_and_rejects_malformed_data(
+    ) -> AppResult<()> {
+        let tmp = TestDir::new("metadata-app");
+        let cli = &tmp.path;
+        let app = cli.join("unused-app");
+        seed_antigravity_root(cli, "same", "cli");
+        seed_antigravity_root(&app, "same", "app");
+        let app_item =
+            crate::antigravity_sessions::list_sessions(&cli.join("missing"), &app)?.remove(0);
+        let rename = |id: &str, locator: Option<String>| {
+            crate::sessions::rename_session_with_dirs(
+                Some("antigravity".into()),
+                fixture_dirs(cli),
+                id.into(),
+                locator,
+                "custom".into(),
+                &crate::family::FamilyLock::default(),
+            )
+        };
+        let ann = app.join("annotations/same.pbtxt");
+        let original = fs::read(&ann)?;
+        assert!(rename("same", None).is_err());
+        assert!(rename("wrong", Some(app_item.rollout_path.clone())).is_err());
+        assert_eq!(fs::read(&ann)?, original);
+        fs::remove_file(&ann)?;
+        rename("same", Some(app_item.rollout_path.clone()))?;
+        assert_eq!(fs::read(cli.join("annotations/same.pbtxt"))?, original);
+        assert!(fs::read_to_string(&ann)?.contains("custom"));
+        for broken in [
+            "title:\"unfinished",
+            "archived:true archived:false",
+            "extra:{ title:\"nested\"",
+        ] {
+            fs::write(&ann, broken)?;
+            assert!(rename("same", Some(app_item.rollout_path.clone())).is_err());
+            assert_eq!(fs::read_to_string(&ann)?, broken);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_metadata_busy_and_failed_commit_leave_both_copies_unchanged() -> AppResult<()> {
+        let tmp = TestDir::new("metadata-rollback");
+        let root = &tmp.path;
+        seed_antigravity_root(root, "sample", "app");
+        let ann = root.join("annotations/sample.pbtxt");
+        let original = fs::read(&ann)?;
+        let db = Connection::open(root.join("conversation_summaries.db"))?;
+        let rename = || {
+            crate::sessions::rename_session_with_dirs(
+                Some("antigravity".into()),
+                fixture_dirs(root),
+                "sample".into(),
+                None,
+                "not committed".into(),
+                &crate::family::FamilyLock::default(),
+            )
+        };
+        db.execute("UPDATE conversation_summaries SET not_fully_idle = 1", [])?;
+        assert!(rename().unwrap_err().to_string().contains("SESSION_BUSY"));
+        assert_eq!(fs::read(&ann)?, original);
+        db.execute_batch(
+            "UPDATE conversation_summaries SET not_fully_idle = 0;
+             CREATE TABLE bad_reference (ref TEXT REFERENCES conversation_summaries(conversation_id)
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_commit AFTER UPDATE OF title ON conversation_summaries
+             BEGIN INSERT INTO bad_reference VALUES ('missing'); END;",
+        )?;
+        let error = rename().unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+        assert_eq!(fs::read(&ann)?, original);
+        assert_eq!(
+            db.query_row("SELECT title FROM conversation_summaries", [], |r| r
+                .get::<_, String>(0))?,
+            "Sample AG Title"
+        );
+        Ok(())
     }
 
     #[test]

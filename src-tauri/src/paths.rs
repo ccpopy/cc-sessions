@@ -262,12 +262,15 @@ pub fn codex_desktop_db_path(codex: &Path) -> PathBuf {
 }
 
 pub fn logs_db_path(codex: &Path) -> AppResult<PathBuf> {
-    let config = read_codex_path_config(codex)?;
-    let dir = match configured_path(codex, &config, "log_dir")? {
+    let dir = match configured_log_dir(codex)? {
         Some(dir) => dir,
         None => codex_sqlite_dir(codex)?,
     };
     Ok(dir.join("logs_2.sqlite"))
+}
+
+pub(crate) fn configured_log_dir(codex: &Path) -> AppResult<Option<PathBuf>> {
+    configured_path(codex, &read_codex_path_config(codex)?, "log_dir")
 }
 
 const DUAL_SQLITE_PREFERENCE_MARGIN_SECS: i64 = 60;
@@ -275,10 +278,8 @@ const CATALOG_SAMPLE_LIMIT: usize = 200;
 
 #[derive(Debug, Default)]
 struct StateDbFingerprint {
-    readable: bool,
     backfill_status: Option<String>,
     max_migration_version: Option<i64>,
-    max_updated_at_ms: Option<i64>,
     threads_count: Option<u64>,
 }
 
@@ -288,8 +289,7 @@ impl StateDbFingerprint {
     }
 
     fn is_populated_not_running(&self) -> bool {
-        self.readable
-            && !self.is_stuck_running()
+        !self.is_stuck_running()
             && (self.backfill_status.is_some()
                 || self.max_migration_version.is_some()
                 || self.threads_count.unwrap_or(0) > 0)
@@ -316,17 +316,11 @@ fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String>
         .unwrap_or_default()
 }
 
-fn probe_state_db_fingerprint(db_path: &Path) -> StateDbFingerprint {
-    let Ok(conn) = crate::state_db::open_ro_probe_at(db_path) else {
-        return StateDbFingerprint::default();
-    };
-    let mut fp = StateDbFingerprint {
-        readable: true,
-        ..StateDbFingerprint::default()
-    };
+fn probe_state_db_fingerprint(conn: &rusqlite::Connection) -> StateDbFingerprint {
+    let mut fp = StateDbFingerprint::default();
 
-    if sqlite_table_exists(&conn, "backfill_state") {
-        let cols = sqlite_table_columns(&conn, "backfill_state");
+    if sqlite_table_exists(conn, "backfill_state") {
+        let cols = sqlite_table_columns(conn, "backfill_state");
         if cols.iter().any(|c| c == "status") {
             let status: Option<String> = conn
                 .query_row(
@@ -343,8 +337,8 @@ fn probe_state_db_fingerprint(db_path: &Path) -> StateDbFingerprint {
         }
     }
 
-    if sqlite_table_exists(&conn, "_sqlx_migrations") {
-        let cols = sqlite_table_columns(&conn, "_sqlx_migrations");
+    if sqlite_table_exists(conn, "_sqlx_migrations") {
+        let cols = sqlite_table_columns(conn, "_sqlx_migrations");
         if cols.iter().any(|c| c == "version") {
             let sql = if cols.iter().any(|c| c == "success") {
                 "SELECT MAX(version) FROM _sqlx_migrations WHERE success != 0"
@@ -355,31 +349,73 @@ fn probe_state_db_fingerprint(db_path: &Path) -> StateDbFingerprint {
         }
     }
 
-    if sqlite_table_exists(&conn, "threads") {
-        let cols = sqlite_table_columns(&conn, "threads");
+    if sqlite_table_exists(conn, "threads") {
         fp.threads_count = conn
             .query_row("SELECT COUNT(*) FROM threads", [], |row| {
                 row.get::<_, i64>(0)
             })
             .ok()
             .and_then(|n| u64::try_from(n).ok());
-
-        let has_ms = cols.iter().any(|c| c == "updated_at_ms");
-        let has_sec = cols.iter().any(|c| c == "updated_at");
-        let ts_sql = match (has_ms, has_sec) {
-            (true, true) => {
-                Some("SELECT MAX(COALESCE(updated_at_ms, updated_at * 1000)) FROM threads")
-            }
-            (true, false) => Some("SELECT MAX(updated_at_ms) FROM threads"),
-            (false, true) => Some("SELECT MAX(updated_at * 1000) FROM threads"),
-            (false, false) => None,
-        };
-        if let Some(sql) = ts_sql {
-            fp.max_updated_at_ms = conn.query_row(sql, [], |row| row.get(0)).ok().flatten();
-        }
     }
 
     fp
+}
+
+#[derive(Default)]
+struct ThreadActivity {
+    updated_at_ms: Option<i64>,
+    rollout: Option<PathBuf>,
+    missing: u64,
+}
+
+// 删除后，旧库可能仍保留时间更晚的孤儿行。只跳过本地会话目录内确认缺失的
+// 文件，未记录路径的旧表仍按时间判断。
+fn latest_thread_activity(
+    root: &Path,
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<ThreadActivity> {
+    let mut activity = ThreadActivity::default();
+    let cols = sqlite_table_columns(conn, "threads");
+    let has = |name| cols.iter().any(|c| c == name);
+    let time = match (has("updated_at_ms"), has("updated_at")) {
+        (true, true) => "COALESCE(updated_at_ms, updated_at * 1000)",
+        (true, false) => "updated_at_ms",
+        (false, true) => "updated_at * 1000",
+        _ => return Ok(activity),
+    };
+    let path = if has("rollout_path") {
+        "rollout_path"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {time}, {path} FROM threads WHERE {time} IS NOT NULL ORDER BY 1 DESC LIMIT {CATALOG_SAMPLE_LIMIT}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(raw) = row.get::<_, Option<String>>(1)? {
+            let file = root.join(host_path_from_codex_record(root, &raw));
+            if (file.starts_with(sessions_dir(root))
+                || file.starts_with(archived_sessions_dir(root)))
+                && !file
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && crate::rollout_io::is_rollout(&file)
+            {
+                match crate::rollout_io::resolve(&file) {
+                    Ok(resolved) => activity.rollout = Some(resolved),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        activity.missing += 1;
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        activity.updated_at_ms = row.get(0)?;
+        break;
+    }
+    Ok(activity)
 }
 
 fn sample_desktop_catalog_local_ids(root: &Path) -> Vec<String> {
@@ -444,8 +480,10 @@ fn resolve_dual_sqlite_candidate(
         return None;
     }
 
-    let root_fp = probe_state_db_fingerprint(root_db);
-    let nested_fp = probe_state_db_fingerprint(nested_db);
+    let root_conn = crate::state_db::open_ro_probe_at(root_db).ok()?;
+    let nested_conn = crate::state_db::open_ro_probe_at(nested_db).ok()?;
+    let root_fp = probe_state_db_fingerprint(&root_conn);
+    let nested_fp = probe_state_db_fingerprint(&nested_conn);
     // 探测失败不等于空库，不能因此选中另一份（可能已过时的）数据库。
     if root_fp.threads_count.is_none() || nested_fp.threads_count.is_none() {
         return None;
@@ -471,9 +509,22 @@ fn resolve_dual_sqlite_candidate(
         _ => {}
     }
 
-    // 3. 比较 threads 活跃时间戳 MAX(COALESCE(updated_at_ms, updated_at * 1000))。
+    // 3. 如果最新有效记录指向同一个文件（或两边均无剩余会话），
+    // 优先选择未残留已删除记录的库，避免旧索引的时间戳让会话重新出现。
     let margin_ms = DUAL_SQLITE_PREFERENCE_MARGIN_SECS * 1000;
-    match (root_fp.max_updated_at_ms, nested_fp.max_updated_at_ms) {
+    let r = latest_thread_activity(root, &root_conn).ok()?;
+    let n = latest_thread_activity(root, &nested_conn).ok()?;
+    let same_rollout = r.rollout.is_some() && r.rollout == n.rollout;
+    let both_empty =
+        root_fp.threads_count == Some(r.missing) && nested_fp.threads_count == Some(n.missing);
+    if same_rollout || both_empty {
+        match (r.missing, n.missing) {
+            (0, 1..) => return Some((root.to_path_buf(), "auto_default_root")),
+            (1.., 0) => return Some((nested.to_path_buf(), "auto_nested")),
+            _ => {}
+        }
+    }
+    match (r.updated_at_ms, n.updated_at_ms) {
         (Some(r), Some(n)) if r >= n.saturating_add(margin_ms) => {
             return Some((root.to_path_buf(), "auto_default_root"));
         }

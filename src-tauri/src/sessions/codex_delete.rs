@@ -15,11 +15,6 @@ use crate::family;
 use crate::models::{DeleteResult, FamilyStore};
 use crate::{paths, state_db};
 
-pub(crate) struct CodexDeleteOutcome {
-    pub(crate) result: DeleteResult,
-    pub(crate) structurally_removed: bool,
-}
-
 struct DeletePreparation {
     id: String,
     rollout_files: Vec<PathBuf>,
@@ -34,26 +29,19 @@ struct RolloutReference {
     history_base_thread_id: Option<String>,
 }
 
-pub(crate) fn delete_codex_artifacts(codex_dir: &Path, id: &str) -> AppResult<CodexDeleteOutcome> {
-    let mut outcomes = delete_codex_artifacts_batch(codex_dir, &[id.to_string()])?;
-    outcomes
+#[cfg(test)]
+pub(crate) fn delete_codex_artifacts(codex_dir: &Path, id: &str) -> AppResult<DeleteResult> {
+    delete_codex_artifacts_batch_with_family_store(codex_dir, &[id.to_string()], None)?
         .pop()
         .ok_or_else(|| AppError::Other("Codex 删除未返回结果".to_string()))
 }
 
 /// Delete all Core and Desktop-visible state for several Codex threads as one compensated unit.
-fn delete_codex_artifacts_batch(
-    codex_dir: &Path,
-    ids: &[String],
-) -> AppResult<Vec<CodexDeleteOutcome>> {
-    delete_codex_artifacts_batch_with_family_store(codex_dir, ids, None)
-}
-
 pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     codex_dir: &Path,
     ids: &[String],
     family_store: Option<&FamilyStore>,
-) -> AppResult<Vec<CodexDeleteOutcome>> {
+) -> AppResult<Vec<DeleteResult>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -72,7 +60,23 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     if !desktop_restart_required {
         crate::codex_projects::preflight_thread_project_state_cleanup(codex_dir, &unique_ids)?;
     }
-    preflight_thread_history_database_for_delete(codex_dir)?;
+    // 双库活跃度可能发生变化，整次删除只选一次主库；日志仍尊重独立的 log_dir。
+    let state_path = paths::state_db_path(codex_dir)?;
+    let sqlite_dir = state_path
+        .parent()
+        .expect("state_db_path includes a file name");
+    let history_path = sqlite_dir.join("thread_history_1.sqlite");
+    let logs_path = paths::configured_log_dir(codex_dir)?
+        .as_deref()
+        .unwrap_or(sqlite_dir)
+        .join("logs_2.sqlite");
+    if history_file_exists(&history_path)? {
+        let history = rusqlite::Connection::open_with_flags(
+            &history_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        history_tables(&history, "main", &history_path)?;
+    }
     let rollout_references = scan_rollout_references(codex_dir)?;
 
     let activity = crate::codex_activity::SessionActivityGuard::observe(
@@ -92,11 +96,6 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
             })
             .collect(),
     )?;
-    // 删除最新会话会改变双库活跃度。附属库必须跟随本次实际写入的主库。
-    let state_path = paths::state_db_path(codex_dir)?;
-    let sqlite_dir = state_path
-        .parent()
-        .expect("state_db_path includes a file name");
     let state = state_db::open_at(&state_path)?;
     // 是否挂载可选扩展表：存在时按删除单元同步清理，兼容旧版本 Codex schema。
     let spawn_edges_attached = sqlite_table_exists(&state, "thread_spawn_edges")?;
@@ -161,12 +160,11 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     }
 
     preflight_history_base_references(&preparations, &rollout_references)?;
-    let logs_attached = attach_logs_database_for_delete(codex_dir, &transaction)?;
-    let thread_history_attached =
-        attach_thread_history_database_for_delete(codex_dir, &transaction)?;
+    let logs_attached = attach_logs_database_for_delete(&logs_path, &transaction)?;
+    let history = attach_thread_history(&transaction, &history_path)?;
     let index_path = paths::session_index_path(codex_dir);
     let mut journal = crate::mutation_journal::MutationJournal::default();
-    let operation = (|| -> AppResult<Vec<CodexDeleteOutcome>> {
+    let operation = (|| -> AppResult<Vec<DeleteResult>> {
         activity.ensure_unchanged()?;
         let mut outcomes = Vec::with_capacity(preparations.len());
         for prepared in &preparations {
@@ -205,11 +203,8 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
             } else {
                 0
             };
-            let rows_history = if thread_history_attached {
-                delete_thread_history_rows(&transaction, &prepared.history_thread_ids)?
-            } else {
-                0
-            };
+            let rows_history =
+                delete_thread_history_rows(&transaction, history, &prepared.history_thread_ids)?;
 
             for rollout in &prepared.rollout_files {
                 journal.remove_file(rollout)?;
@@ -226,24 +221,21 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
                 crate::archive_ledger::remove(codex_dir, &prepared.id)
             })?;
 
-            outcomes.push(CodexDeleteOutcome {
-                result: DeleteResult {
-                    id: prepared.id.clone(),
-                    rollout_path: prepared.rollout_path.clone(),
-                    threads_rows_deleted: rows as u32,
-                    logs_rows_deleted: rows_logs as u32,
-                    history_rows_deleted: rows_history.min(u32::MAX as usize) as u32,
-                    rollout_deleted: !prepared.rollout_files.is_empty(),
-                    rollout_missing: prepared.rollout_files.is_empty(),
-                    sidecar_deleted: false,
-                    tasks_deleted: false,
-                    file_history_deleted: false,
-                    shared_data_preserved: false,
-                    desktop_restart_required,
-                    ok: true,
-                    error: None,
-                },
-                structurally_removed: true,
+            outcomes.push(DeleteResult {
+                id: prepared.id.clone(),
+                rollout_path: prepared.rollout_path.clone(),
+                threads_rows_deleted: rows as u32,
+                logs_rows_deleted: rows_logs as u32,
+                history_rows_deleted: rows_history.min(u32::MAX as usize) as u32,
+                rollout_deleted: !prepared.rollout_files.is_empty(),
+                rollout_missing: prepared.rollout_files.is_empty(),
+                sidecar_deleted: false,
+                tasks_deleted: false,
+                file_history_deleted: false,
+                shared_data_preserved: false,
+                desktop_restart_required,
+                ok: true,
+                error: None,
             });
         }
 
@@ -281,7 +273,7 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     };
     if crate::codex_projects::should_defer_desktop_state_cleanup() {
         for outcome in &mut outcomes {
-            outcome.result.desktop_restart_required = true;
+            outcome.desktop_restart_required = true;
         }
     }
 
@@ -300,8 +292,8 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     {
         let message = format!("会话主体已删除，但 Codex 附属状态库清理失败: {error}");
         for outcome in &mut outcomes {
-            outcome.result.ok = false;
-            outcome.result.error = Some(message.clone());
+            outcome.ok = false;
+            outcome.error = Some(message.clone());
         }
     }
 
@@ -315,13 +307,13 @@ pub(crate) fn delete_codex_artifacts_batch_with_family_store(
     {
         let message = format!("会话主体已删除，但 Codex Desktop 目录缓存清理失败: {error}");
         for outcome in &mut outcomes {
-            outcome.result.ok = false;
-            match outcome.result.error.as_mut() {
+            outcome.ok = false;
+            match outcome.error.as_mut() {
                 Some(existing) => {
                     existing.push_str("; ");
                     existing.push_str(&message);
                 }
-                None => outcome.result.error = Some(message.clone()),
+                None => outcome.error = Some(message.clone()),
             }
         }
     }
@@ -496,12 +488,8 @@ fn preflight_history_base_references(
     Ok(())
 }
 
-fn attach_thread_history_database_for_delete(
-    codex_dir: &Path,
-    transaction: &rusqlite::Transaction<'_>,
-) -> AppResult<bool> {
-    let history_path = crate::paths::thread_history_db_path(codex_dir)?;
-    let metadata = match fs::symlink_metadata(&history_path) {
+fn history_file_exists(history_path: &Path) -> AppResult<bool> {
+    let metadata = match fs::symlink_metadata(history_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
@@ -509,105 +497,89 @@ fn attach_thread_history_database_for_delete(
     if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
         return Err(AppError::Path(format!(
             "Codex thread history 数据库不是普通文件: {}",
-            history_path.to_string_lossy()
+            history_path.display()
         )));
-    }
-    transaction.execute(
-        "ATTACH DATABASE ?1 AS delete_history",
-        [history_path.to_string_lossy().into_owned()],
-    )?;
-    const TABLES: [&str; 4] = [
-        "thread_turns",
-        "thread_items",
-        "thread_history_projection_state",
-        "thread_realtime_items",
-    ];
-    for table in TABLES {
-        let exists: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM delete_history.sqlite_schema WHERE type='table' AND name=?1)",
-            [table],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(AppError::Other(format!(
-                "Codex thread history 数据库缺少 {table} 表: {}",
-                history_path.to_string_lossy()
-            )));
-        }
     }
     Ok(true)
 }
 
-fn preflight_thread_history_database_for_delete(codex_dir: &Path) -> AppResult<()> {
-    let history_path = crate::paths::thread_history_db_path(codex_dir)?;
-    let metadata = match fs::symlink_metadata(&history_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
-        return Err(AppError::Path(format!(
-            "Codex thread history 数据库不是普通文件: {}",
-            history_path.to_string_lossy()
-        )));
-    }
-    let connection = rusqlite::Connection::open_with_flags(
-        &history_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    for table in [
-        "thread_turns",
-        "thread_items",
-        "thread_history_projection_state",
+fn history_tables(
+    conn: &rusqlite::Connection,
+    schema: &str,
+    path: &Path,
+) -> AppResult<&'static [&'static str]> {
+    const TABLES: [&str; 4] = [
         "thread_realtime_items",
-    ] {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-            [table],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(AppError::Other(format!(
-                "Codex thread history 数据库缺少 {table} 表: {}",
-                history_path.to_string_lossy()
-            )));
+        "thread_items",
+        "thread_turns",
+        "thread_history_projection_state",
+    ];
+    let exists = |table: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_schema WHERE type='table' AND name=?1)"),
+            [table], |row| row.get(0),
+        )
+    };
+    let missing = |table: &str| {
+        AppError::Other(format!(
+            "Codex thread history 数据库缺少 {table} 表: {}",
+            path.display()
+        ))
+    };
+    for table in &TABLES[1..] {
+        if !exists(table)? {
+            return Err(missing(table));
         }
     }
-    Ok(())
+    if exists(TABLES[0])? {
+        return Ok(&TABLES);
+    }
+    // 官方历史库从迁移 0005 起才有实时消息表。缺表时只接受已知的早期版本。
+    if exists("_sqlx_migrations")? && conn.query_row(
+        &format!("SELECT COALESCE(MAX(version) BETWEEN 1 AND 4 AND MIN(success) = 1, 0) FROM {schema}._sqlx_migrations"),
+        [], |r| r.get::<_,bool>(0),
+    )? {
+        return Ok(&TABLES[1..]);
+    }
+    Err(missing(TABLES[0]))
 }
 
-fn delete_thread_history_rows(
+pub(super) fn attach_thread_history(
+    conn: &rusqlite::Connection,
+    path: &Path,
+) -> AppResult<&'static [&'static str]> {
+    if !history_file_exists(path)? {
+        return Ok(&[]);
+    }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS delete_history",
+        [path.to_string_lossy().into_owned()],
+    )?;
+    history_tables(conn, "delete_history", path)
+}
+
+pub(super) fn delete_thread_history_rows(
     transaction: &rusqlite::Transaction<'_>,
+    tables: &[&str],
     thread_ids: &[String],
 ) -> AppResult<usize> {
-    let mut deleted = 0usize;
-    for thread_id in thread_ids {
-        deleted += transaction.execute(
-            "DELETE FROM delete_history.thread_items WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        deleted += transaction.execute(
-            "DELETE FROM delete_history.thread_realtime_items WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        deleted += transaction.execute(
-            "DELETE FROM delete_history.thread_turns WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        deleted += transaction.execute(
-            "DELETE FROM delete_history.thread_history_projection_state WHERE thread_id = ?1",
-            [thread_id],
-        )?;
+    let mut deleted = 0;
+    for table in tables {
+        let mut statement = transaction.prepare_cached(&format!(
+            "DELETE FROM delete_history.{table} WHERE thread_id = ?1"
+        ))?;
+        for thread_id in thread_ids {
+            deleted += statement.execute([thread_id])?;
+        }
     }
     Ok(deleted)
 }
 
 fn attach_logs_database_for_delete(
-    codex_dir: &Path,
+    logs_path: &Path,
     transaction: &rusqlite::Transaction<'_>,
 ) -> AppResult<bool> {
-    let logs_path = crate::paths::logs_db_path(codex_dir)?;
-    let metadata = match fs::symlink_metadata(&logs_path) {
+    let metadata = match fs::symlink_metadata(logs_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),

@@ -176,7 +176,9 @@ fn list_composer_sessions(cursor_dir: &Path) -> AppResult<Vec<SessionSummary>> {
 
     let mut sessions = Vec::new();
     for (id, workspace_id, created, updated, archived, subagent, header) in candidates {
-        if bubble_counts.get(&id).copied().unwrap_or(0) == 0 {
+        if !bubble_counts.contains_key(&id)
+            || (bubble_counts[&id] == 0 && single_prompt(&connection, &id, &header)?.is_none())
+        {
             continue;
         }
         // 子代理不单独出现在列表里：它们记在父会话的 subagentComposerIds 上，
@@ -355,6 +357,47 @@ fn composer_list_stats<'a>(
     Ok((counts, models))
 }
 
+// Cursor 3.24 可能只留下首条提问而未填充索引。没有显式顺序时不拼接散落的历史气泡。
+pub(crate) fn single_prompt(
+    connection: &Connection,
+    session: &str,
+    header: &Value,
+) -> AppResult<Option<BubbleRef>> {
+    let subtitle = string_field(header, "subtitle");
+    if subtitle.is_empty() || header.get("isDraft").and_then(Value::as_bool) != Some(false) {
+        return Ok(None);
+    }
+    let prefix = format!("bubbleId:{session}:");
+    let mut statement = connection.prepare(
+        "SELECT key, CAST(value AS BLOB) FROM cursorDiskKV WHERE key >= ?1 AND key < ?2 LIMIT 2",
+    )?;
+    let mut rows = statement.query([&prefix, &format!("bubbleId:{session};")])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let key: String = row.get(0)?;
+    let raw: Option<Vec<u8>> = row.get(1)?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    let Some(bubble) = raw.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+        return Ok(None);
+    };
+    Ok(key
+        .strip_prefix(&prefix)
+        .filter(|id| matches_prompt(header, &bubble, id))
+        .map(|_| bubble_ref(&bubble)))
+}
+
+pub(crate) fn matches_prompt(header: &Value, bubble: &Value, id: &str) -> bool {
+    !id.is_empty()
+        && header.get("isDraft").and_then(Value::as_bool) == Some(false)
+        && bubble.get("bubbleId").and_then(Value::as_str) == Some(id)
+        && bubble.get("type").and_then(Value::as_i64) == Some(BUBBLE_TYPE_USER)
+        && !string_field(header, "subtitle").is_empty()
+        && string_field(header, "subtitle") == string_field(bubble, "text")
+}
+
 fn has_kv_prefix(connection: &Connection, prefix: &str) -> AppResult<bool> {
     let mut end = prefix.to_string();
     let last = end.pop().unwrap_or(':');
@@ -412,7 +455,7 @@ fn compare_chunk_keys(left: &str, right: &str) -> std::cmp::Ordering {
     }
 }
 
-fn parse_conv_header_chunk(raw: &[u8]) -> (Vec<BubbleRef>, bool) {
+pub(crate) fn parse_conv_header_chunk(raw: &[u8]) -> (Vec<BubbleRef>, bool) {
     let Ok(value) = serde_json::from_slice::<Value>(raw) else {
         return (Vec::new(), !raw.is_empty());
     };
@@ -768,8 +811,8 @@ fn load_composer_events(
 
 /// 一条气泡在会话索引中的位置信息。
 #[derive(Debug, Clone)]
-struct BubbleRef {
-    id: String,
+pub(crate) struct BubbleRef {
+    pub(crate) id: String,
     kind: i64,
     created_at: String,
     preview: String,
@@ -837,6 +880,14 @@ fn session_index(
     if data.is_none() && order.is_empty() {
         return Err(AppError::NotFound(format!("Cursor 会话不存在: {session}")));
     }
+    let has_index = !order.is_empty();
+    if !has_index {
+        order.extend(single_prompt(
+            connection,
+            session,
+            &composer_header(connection, session)?,
+        )?);
+    }
     let index = Arc::new(SessionIndex {
         order,
         model: data.as_ref().and_then(session_model),
@@ -846,6 +897,9 @@ fn session_index(
             .and_then(Value::as_i64),
     });
 
+    if !has_index {
+        return Ok(index);
+    }
     let mut cache = index_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1431,6 +1485,58 @@ mod tests {
             validate_data_dir(&fixture.root, &fixture.root.join("agent"))?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_empty_index_matches_only_a_single_confirmed_prompt() -> AppResult<()> {
+        let fixture = fixture("single-prompt")?;
+        let db = connect(&fixture)?;
+        for id in ["single", "draft", "stale", "multiple", "indexed"] {
+            insert_header(
+                &db,
+                id,
+                0,
+                0,
+                json!({"name":"Chat","subtitle":"Question","isDraft":id=="draft"}),
+            )?;
+            let order = if id == "indexed" {
+                json!([{"bubbleId":"chosen","type":2}])
+            } else {
+                json!([])
+            };
+            insert_kv(
+                &db,
+                &format!("composerData:{id}"),
+                json!({"fullConversationHeadersOnly":order}),
+            )?;
+            let text = if id == "stale" {
+                "Earlier question"
+            } else {
+                "Question"
+            };
+            insert_kv(
+                &db,
+                &format!("bubbleId:{id}:first"),
+                json!({"type":1,"bubbleId":"first","createdAt":"2026-12-01T00:00:00Z","text":text}),
+            )?;
+            if matches!(id, "multiple" | "indexed") {
+                insert_kv(
+                    &db,
+                    &format!("bubbleId:{id}:chosen"),
+                    json!({"type":2,"bubbleId":"chosen","text":"Reply"}),
+                )?;
+            }
+        }
+        drop(db);
+        let sessions = list_sessions(&fixture.root, &fixture.root.join("agent"))?;
+        assert_eq!(sessions.len(), 2);
+        for (id, expected) in [("single", "Question"), ("indexed", "Reply")] {
+            let item = sessions.iter().find(|item| item.id == id).unwrap();
+            let events = load_preview_events_from_locator(&item.rollout_path)?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].text_summary, expected);
+        }
         Ok(())
     }
 

@@ -21,6 +21,7 @@ use crate::state_db;
 
 pub(crate) mod codex_delete;
 
+#[cfg(test)]
 pub(crate) use codex_delete::delete_codex_artifacts;
 use codex_delete::delete_codex_artifacts_batch_with_family_store;
 
@@ -662,7 +663,28 @@ pub fn set_archived_with_dirs(
     v: bool,
     lock: &family::FamilyLock,
 ) -> AppResult<()> {
+    set_archived_with_locator(provider, dirs, id, None, v, lock)
+}
+
+pub fn set_archived_with_locator(
+    provider: Option<String>,
+    dirs: ProviderDirs,
+    id: String,
+    rollout_path: Option<String>,
+    v: bool,
+    lock: &family::FamilyLock,
+) -> AppResult<()> {
     let provider = provider_or_codex(provider);
+    if provider == "antigravity" {
+        use crate::antigravity_sessions::metadata::{update, Change};
+        return update(
+            &dirs,
+            &id,
+            rollout_path.as_deref(),
+            Change::Archived(v),
+            lock,
+        );
+    }
     let roots = if provider == "cursor" {
         vec![dirs.cursor_path(), dirs.cursor_agent_path()]
     } else {
@@ -673,7 +695,6 @@ pub fn set_archived_with_dirs(
         "opencode" => crate::opencode_sessions::set_archived(&dirs.opencode_path(), &id, v),
         "cursor" => crate::cursor_mutate::set_archived(&dirs, &id, v),
         "claude" => Err(AppError::Other("Claude 会话不支持归档".into())),
-        "antigravity" => Err(AppError::Other("Antigravity 会话当前仅支持只读查看".into())),
         other => Err(AppError::Other(format!("不支持的 provider: {other}"))),
     })
 }
@@ -727,10 +748,7 @@ pub fn rename_session_with_dirs(
             crate::claude_transfer::rename_session(&claude, &id, rollout_path.as_deref(), &title)
         });
     }
-    if provider == "antigravity" {
-        return Err(AppError::Other("Antigravity 会话当前仅支持只读查看".into()));
-    }
-    if provider != "codex" {
+    if !matches!(provider.as_str(), "codex" | "antigravity") {
         return Err(AppError::Other(format!("不支持的 provider: {provider}")));
     }
     let title = title.trim().to_string();
@@ -739,6 +757,17 @@ pub fn rename_session_with_dirs(
     }
     if title.chars().count() > 120 {
         return Err(AppError::Other("会话名称过长（最多 120 个字符）".into()));
+    }
+    if provider == "antigravity" {
+        use crate::antigravity_sessions::metadata::{update, Change};
+        update(
+            &dirs,
+            &id,
+            rollout_path.as_deref(),
+            Change::Title(&title),
+            lock,
+        )?;
+        return Ok(1);
     }
     family::with_lock(lock, &PathBuf::from(&codex_dir), |_guard| {
         rename_session_locked(codex_dir, id, title)
@@ -812,10 +841,10 @@ fn rewrite_rollout_cwd(path: &Path, session_id: &str, new_cwd: &str) -> AppResul
 }
 
 fn resolve_family_ids_for_move(
-    store: &crate::models::FamilyStore,
+    store: &mut crate::models::FamilyStore,
     id: &str,
 ) -> AppResult<(Option<String>, Vec<String>)> {
-    let family_id = family::resolve_family_id_strict(store, id)?;
+    let family_id = family::resolve_family_id_for_mutation(store, id)?;
     let ids = match family_id.as_ref() {
         Some(family_id) => store
             .families
@@ -952,7 +981,7 @@ fn move_session_cwd_locked_with_post_project_sync(
     let (target_host, target_record) = normalize_move_target_cwd(&codex, &target_cwd)?;
     let new_cwd = paths::strip_verbatim(&target_host.to_string_lossy());
     let mut store = family::load(&codex)?;
-    let (family_id, ids) = resolve_family_ids_for_move(&store, &id)?;
+    let (family_id, ids) = resolve_family_ids_for_move(&mut store, &id)?;
     crate::codex_projects::validate_thread_project_assignments(&codex, &ids, &new_cwd)?;
     let mut rollouts = HashMap::new();
     let mut paginated_ids = HashSet::new();
@@ -981,6 +1010,7 @@ fn move_session_cwd_locked_with_post_project_sync(
             .collect(),
     )?;
     store = family::load(&codex)?;
+    family::resolve_family_id_for_mutation(&mut store, &id)?;
     let index_ids = crate::repair::read_session_index_ids(&codex)?;
     let state = state_db::open(&codex)?;
     let has_name = crate::repair::threads_table_columns(&state)?
@@ -991,10 +1021,10 @@ fn move_session_cwd_locked_with_post_project_sync(
     } else {
         "SELECT COALESCE(NULLIF(title,''), COALESCE(first_user_message,'')) FROM threads WHERE id = ?"
     };
-    let move_history_attached = if !paginated_ids.is_empty() {
-        attach_optional_move_history_db(&codex, &state)?
+    let history = if !paginated_ids.is_empty() {
+        codex_delete::attach_thread_history(&state, &paths::thread_history_db_path(&codex)?)?
     } else {
-        false
+        &[]
     };
     let move_turn_metadata_attached = if !paginated_ids.is_empty() {
         attach_optional_move_turn_metadata_db(&codex, &state)?
@@ -1040,9 +1070,11 @@ fn move_session_cwd_locked_with_post_project_sync(
         // 原地改写 paginated rollout 的 cwd 会改变字节偏移，必须清理对应分页投影与 turn_metadata，
         // 让 Codex 官方投影器在下次加载时基于最新 JSONL 重建精确字节偏移与 items_revision。
         if !paginated_rewritten_ids.is_empty() {
-            if move_history_attached {
-                invalidate_moved_thread_history(&transaction, &paginated_rewritten_ids)?;
-            }
+            codex_delete::delete_thread_history_rows(
+                &transaction,
+                history,
+                &paginated_rewritten_ids,
+            )?;
             if move_turn_metadata_attached {
                 invalidate_moved_turn_metadata(&transaction, &paginated_rewritten_ids)?;
             }
@@ -1194,66 +1226,6 @@ fn ensure_no_history_base_children_for_move(
     Ok(())
 }
 
-fn attach_optional_move_history_db(codex: &Path, conn: &rusqlite::Connection) -> AppResult<bool> {
-    let history_path = paths::thread_history_db_path(codex)?;
-    let metadata = match fs::symlink_metadata(&history_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.is_file() || crate::path_safety::metadata_is_link_or_reparse(&metadata) {
-        return Err(AppError::Path(format!(
-            "Codex thread history 数据库不是普通文件: {}",
-            history_path.to_string_lossy()
-        )));
-    }
-    conn.execute(
-        "ATTACH DATABASE ?1 AS move_history",
-        [history_path.to_string_lossy().into_owned()],
-    )?;
-    for table in [
-        "thread_turns",
-        "thread_items",
-        "thread_history_projection_state",
-        "thread_realtime_items",
-    ] {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM move_history.sqlite_schema WHERE type='table' AND name=?1)",
-            [table],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn invalidate_moved_thread_history(
-    transaction: &rusqlite::Transaction<'_>,
-    thread_ids: &[String],
-) -> AppResult<()> {
-    for thread_id in thread_ids {
-        transaction.execute(
-            "DELETE FROM move_history.thread_items WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM move_history.thread_realtime_items WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM move_history.thread_turns WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM move_history.thread_history_projection_state WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-    }
-    Ok(())
-}
-
 fn attach_optional_move_turn_metadata_db(
     codex: &Path,
     conn: &rusqlite::Connection,
@@ -1390,7 +1362,7 @@ pub fn move_session_cwd_with_provider_dirs_and_options(
                 crate::opencode_transfer::move_session_cwd(&data_dir, &id, &target_cwd)
             })
         }
-        "antigravity" => Err(AppError::Other("Antigravity 会话当前仅支持只读查看".into())),
+        "antigravity" => Err(AppError::Other("Antigravity 会话不支持移动工作目录".into())),
         other => Err(AppError::Other(format!("不支持的 provider: {other}"))),
     }
 }
@@ -1399,7 +1371,7 @@ fn set_archived_codex_locked(codex_dir: String, id: String, v: bool) -> AppResul
     let codex = PathBuf::from(&codex_dir);
     let mut family_store = family::load(&codex)?;
     // Validate the bidirectional mapping before moving any file.
-    family::resolve_family_id_strict(&family_store, &id)?;
+    let mut family_id = family::resolve_family_id_for_mutation(&mut family_store, &id)?;
     let state = state_db::open(&codex)?;
 
     // 1) 定位当前 rollout 文件：优先 threads 记录，缺失/漂移时按文件名兜底
@@ -1444,6 +1416,7 @@ fn set_archived_codex_locked(codex_dir: String, id: String, v: bool) -> AppResul
     {
         let prepared = crate::rollout_io::materialize_for_write(&current)?;
         family_store = family::load(&codex)?;
+        family_id = family::resolve_family_id_for_mutation(&mut family_store, &id)?;
         prepared
     } else {
         current
@@ -1528,27 +1501,28 @@ fn set_archived_codex_locked(codex_dir: String, id: String, v: bool) -> AppResul
             .unwrap_or_default();
         crate::repair::append_index_line(&codex, &id, &thread_name, &target)?;
     }
-    let mut family_changed =
-        family::update_manual_archive_metadata(&mut family_store, &codex, &id, v, &target)?;
-    family_changed |=
-        reconcile_family_active_after_archive_toggle(&mut family_store, &codex, &state, &id)?;
-    if family_changed {
+    let sha256 = if let Some(family_id) = family_id {
+        let family = family_store
+            .families
+            .get_mut(&family_id)
+            .expect("validated family");
+        let sha256 = family::record_manual_archive(family, &codex, &id, v, &target)?;
+        reconcile_family_active_after_archive_toggle(
+            &mut family_store,
+            &codex,
+            &state,
+            &family_id,
+        )?;
         family::save(&codex, &family_store)?;
-    }
+        sha256
+    } else {
+        None
+    };
 
     // 5) 归档来源账本：手动归档/取消归档是权威的 Manual 来源（D13）。
     //    既有代码没有 MutationJournal，因此放在所有文件/数据库写入成功之后，
     //    ledger 失败不会影响主流程已完成的状态，用户重试即可补齐。
     if v {
-        let sha256 = family::resolve_family_id_strict(&family_store, &id)?.and_then(|family_id| {
-            family_store
-                .families
-                .get(&family_id)?
-                .chain
-                .iter()
-                .find(|branch| branch.id == id)
-                .and_then(|branch| branch.sha256.clone())
-        });
         crate::archive_ledger::record(
             &codex,
             &id,
@@ -1577,38 +1551,24 @@ fn reconcile_family_active_after_archive_toggle(
     store: &mut crate::models::FamilyStore,
     codex_dir: &Path,
     state: &rusqlite::Connection,
-    changed_id: &str,
-) -> AppResult<bool> {
-    let Some(family_id) = family::resolve_family_id_strict(store, changed_id)? else {
-        return Ok(false);
-    };
-    let (active_id, branches) = {
-        let family = store
-            .families
-            .get(&family_id)
-            .ok_or_else(|| AppError::NotFound(format!("family not found: {family_id}")))?;
-        (
-            family.active_id.clone(),
-            family
-                .chain
-                .iter()
-                .map(|branch| (branch.id.clone(), branch.provider.clone()))
-                .collect::<Vec<_>>(),
-        )
-    };
+    family_id: &str,
+) -> AppResult<()> {
+    let family = &store.families[family_id];
+    let branches = family
+        .chain
+        .iter()
+        .map(|branch| (branch.id.clone(), branch.provider.clone()))
+        .collect::<Vec<_>>();
     let usable = load_usable_family_branches(codex_dir, state, &branches)?;
     let current_provider = crate::repair::read_current_provider_export(codex_dir).ok();
-    let Some(representative) =
-        select_usable_family_representative(&usable, current_provider.as_deref(), &active_id)
-    else {
-        return Ok(false);
-    };
-    if representative.id == active_id {
-        return Ok(false);
+    if let Some(representative) =
+        select_usable_family_representative(&usable, current_provider.as_deref(), &family.active_id)
+    {
+        if representative.id != family.active_id {
+            family::set_active(store, family_id, &representative.id)?;
+        }
     }
-
-    family::set_active(store, &family_id, &representative.id)?;
-    Ok(true)
+    Ok(())
 }
 
 fn load_usable_family_branches(
@@ -1846,7 +1806,7 @@ pub fn delete_session_with_dirs(
             .ok_or_else(|| AppError::Other("Claude 删除未返回结果".to_string())),
         "opencode" => crate::opencode_sessions::delete_session(&dirs.opencode_path(), &target.id),
         "cursor" => crate::cursor_mutate::delete_session(&dirs, &target.id),
-        "antigravity" => Err(AppError::Other("Antigravity 会话当前仅支持只读查看".into())),
+        "antigravity" => Err(AppError::Other("请在 Antigravity 原客户端删除会话".into())),
         other => Err(AppError::Other(format!("不支持的 provider: {other}"))),
     })
 }
@@ -1931,7 +1891,7 @@ pub fn delete_sessions_with_dirs(
                 })
                 .collect())
         }
-        "antigravity" => Err(AppError::Other("Antigravity 会话当前仅支持只读查看".into())),
+        "antigravity" => Err(AppError::Other("请在 Antigravity 原客户端删除会话".into())),
         other => Err(AppError::Other(format!("不支持的 provider: {other}"))),
     })
 }
@@ -1995,21 +1955,18 @@ fn delete_codex_targets_locked(
     codex_dir: &Path,
     targets: Vec<DeleteTarget>,
 ) -> AppResult<Vec<DeleteResult>> {
-    let store = family::load(codex_dir)?;
+    let mut store = family::load(codex_dir)?;
     // Resolve every target before the first destructive write. A broken family/index mapping
     // must never leave a half-deleted logical conversation.
     let resolved = targets
         .iter()
         .map(|target| {
             validate_delete_id(&target.id)
-                .and_then(|()| family::resolve_family_id_strict(&store, &target.id))
+                .and_then(|()| family::resolve_family_id_for_mutation(&mut store, &target.id))
                 .map(|family_id| {
-                    let is_active = family_id.as_ref().is_some_and(|family_id| {
-                        store
-                            .families
-                            .get(family_id)
-                            .is_some_and(|family| family.active_id == target.id)
-                    });
+                    let is_active = family_id
+                        .as_ref()
+                        .is_some_and(|family_id| store.families[family_id].active_id == target.id);
                     (family_id, is_active)
                 })
                 .map_err(|error| error.to_string())
@@ -2028,10 +1985,8 @@ fn delete_codex_targets_locked(
         .iter()
         .zip(resolved)
         .map(|(target, resolution)| {
-            resolution.map(|(family_id, is_active)| match family_id {
-                Some(family_id)
-                    if is_active || families_selected_for_full_delete.contains(&family_id) =>
-                {
+            resolution.map(|(family_id, _)| match family_id {
+                Some(family_id) if families_selected_for_full_delete.contains(&family_id) => {
                     CodexDeletePlanKey::Family(family_id)
                 }
                 Some(family_id) => CodexDeletePlanKey::Branch {
@@ -2058,11 +2013,7 @@ fn delete_codex_targets_locked(
     for key in &unique_keys {
         match key {
             CodexDeletePlanKey::Family(family_id) => {
-                let family_record = store
-                    .families
-                    .get(family_id)
-                    .ok_or_else(|| AppError::NotFound(format!("family: {family_id}")))?;
-                for branch in &family_record.chain {
+                for branch in &store.families[family_id].chain {
                     if seen_physical_ids.insert(branch.id.clone()) {
                         physical_ids.push(branch.id.clone());
                     }
@@ -2077,7 +2028,7 @@ fn delete_codex_targets_locked(
                 if seen_physical_ids.insert(branch_id.clone()) {
                     physical_ids.push(branch_id.clone());
                 }
-                family::remove_non_active_branch(&mut next_store, family_id, branch_id)?;
+                family::remove_validated_branch(&mut next_store, family_id, branch_id)?;
                 family_changed = true;
             }
             CodexDeletePlanKey::Session(id) => {
@@ -2098,21 +2049,20 @@ fn delete_codex_targets_locked(
         Ok(outcomes) => {
             let by_id = outcomes
                 .into_iter()
-                .map(|outcome| (outcome.result.id.clone(), outcome.result))
+                .map(|outcome| (outcome.id.clone(), outcome))
                 .collect::<HashMap<_, _>>();
             for key in &unique_keys {
                 let key_ids = match key {
-                    CodexDeletePlanKey::Family(family_id) => store
-                        .families
-                        .get(family_id)
-                        .into_iter()
-                        .flat_map(|family| family.chain.iter().map(|branch| branch.id.clone()))
+                    CodexDeletePlanKey::Family(family_id) => store.families[family_id]
+                        .chain
+                        .iter()
+                        .map(|branch| branch.id.clone())
                         .collect::<Vec<_>>(),
                     CodexDeletePlanKey::Branch { branch_id, .. }
                     | CodexDeletePlanKey::Session(branch_id) => vec![branch_id.clone()],
                 };
                 let target = DeleteTarget {
-                    id: key_ids.first().cloned().unwrap_or_default(),
+                    id: key_ids[0].clone(),
                     rollout_path: None,
                 };
                 let mut aggregate = empty_delete_result(&target);
@@ -2130,11 +2080,9 @@ fn delete_codex_targets_locked(
             let message = error.to_string();
             for key in &unique_keys {
                 let id = match key {
-                    CodexDeletePlanKey::Family(family_id) => store
-                        .families
-                        .get(family_id)
-                        .map(|family| family.active_id.clone())
-                        .unwrap_or_else(|| family_id.clone()),
+                    CodexDeletePlanKey::Family(family_id) => {
+                        store.families[family_id].active_id.clone()
+                    }
                     CodexDeletePlanKey::Branch { branch_id, .. }
                     | CodexDeletePlanKey::Session(branch_id) => branch_id.clone(),
                 };
@@ -2530,7 +2478,7 @@ fn claude_session_identity(path: &Path) -> AppResult<Option<String>> {
 
 #[cfg(test)]
 fn delete_one(codex_dir: &Path, id: &str) -> AppResult<DeleteResult> {
-    Ok(delete_codex_artifacts(codex_dir, id)?.result)
+    delete_codex_artifacts(codex_dir, id)
 }
 
 pub(crate) fn validate_codex_rollout_path(
@@ -5324,6 +5272,151 @@ mod tests {
     }
 
     #[test]
+    fn legacy_family_extra_active_deletes_only_selected_visible_branch() -> AppResult<()> {
+        let codex = temp_dir("legacy-family-extra-active");
+        let old = "019d0000-0000-7000-8000-000000000001";
+        let current = "019d0000-0000-7000-8000-000000000002";
+        let other = "019d0000-0000-7000-8000-000000000003";
+        let files = codex_family_fixture(
+            &codex,
+            old,
+            current,
+            &[old, current, other].map(|id| FamilyBranchFixture {
+                id,
+                archived: false,
+            }),
+        )?;
+        let mut store = family::load(&codex)?;
+        for branch in &mut store.families.get_mut(old).unwrap().chain {
+            branch.status = BranchStatus::Active;
+        }
+        family::save(&codex, &store)?;
+        let current_before = fs::read(&files[current])?;
+        let results = delete_sessions_with_lock(
+            Some("codex".into()),
+            codex.to_string_lossy().into_owned(),
+            None,
+            vec![old.into()],
+            None,
+            &family::FamilyLock::default(),
+        )?;
+        assert!(results[0].ok, "{:?}", results[0].error);
+        assert_eq!(results[0].threads_rows_deleted, 1);
+        assert!(!files[old].exists());
+        assert_eq!(fs::read(&files[current])?, current_before);
+        assert!(files[other].is_file());
+        let store = family::load(&codex)?;
+        assert_eq!(store.families[old].active_id, current);
+        assert_eq!(store.families[old].root_id, current);
+        assert!(!store.index.contains_key(old));
+        assert_eq!(
+            family::resolve_family_id_strict(&store, other)?.as_deref(),
+            Some(old)
+        );
+        let index = fs::read_to_string(paths::session_index_path(&codex))?;
+        assert!(index.contains(current) && index.contains(other) && !index.contains(old));
+        fs::remove_dir_all(codex)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_family_move_archive_and_branch_panel_preserve_current_branch() -> AppResult<()> {
+        for operation in ["move", "archive", "branch"] {
+            let codex = temp_dir("legacy-family-actions");
+            let old = "old-branch";
+            let current = "current-branch";
+            let files = codex_family_fixture(
+                &codex,
+                old,
+                current,
+                &[old, current].map(|id| FamilyBranchFixture {
+                    id,
+                    archived: false,
+                }),
+            )?;
+            let mut store = family::load(&codex)?;
+            store.families.get_mut(old).unwrap().chain[0].status = BranchStatus::Active;
+            assert!(family::resolve_family_id_strict(&store, old).is_err());
+            family::save(&codex, &store)?;
+            let dir = codex.to_string_lossy().into_owned();
+            let lock = family::FamilyLock::default();
+            match operation {
+                "move" => {
+                    let target = codex.join("project");
+                    fs::create_dir(&target)?;
+                    move_session_cwd_with_lock(
+                        None,
+                        dir,
+                        old.into(),
+                        target.to_string_lossy().into_owned(),
+                        &lock,
+                    )?;
+                }
+                "archive" => set_archived_with_lock(None, dir, old.into(), true, &lock)?,
+                _ => {
+                    let result = crate::repair::delete_family_branch_with_lock(
+                        dir,
+                        old.into(),
+                        old.into(),
+                        &lock,
+                    )?;
+                    assert!(result.ok, "{:?}", result.error);
+                    assert!(!files[old].exists());
+                }
+            }
+            let store = family::load(&codex)?;
+            assert_eq!(
+                family::resolve_family_id_strict(&store, current)?.as_deref(),
+                Some(old)
+            );
+            assert_eq!(store.families[old].active_id, current);
+            assert_eq!(store.index.contains_key(old), operation != "branch");
+            assert!(files[current].is_file());
+            fs::remove_dir_all(codex)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_family_branch_panel_validates_before_deleting_any_data() -> AppResult<()> {
+        let codex = temp_dir("legacy-family-invalid-index");
+        let old = "old-branch";
+        let current = "current-branch";
+        let files = codex_family_fixture(
+            &codex,
+            old,
+            current,
+            &[old, current].map(|id| FamilyBranchFixture {
+                id,
+                archived: false,
+            }),
+        )?;
+        let mut store = family::load(&codex)?;
+        store.families.get_mut(old).unwrap().chain[0].status = BranchStatus::Active;
+        store.index.remove(current);
+        family::save(&codex, &store)?;
+        let before = fs::read(paths::family_store_path(&codex))?;
+        let result = crate::repair::delete_family_branch_with_lock(
+            codex.to_string_lossy().into_owned(),
+            old.into(),
+            old.into(),
+            &family::FamilyLock::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(paths::family_store_path(&codex))?, before);
+        assert!(files[old].exists() && files[current].exists());
+        assert!(fs::read_to_string(paths::session_index_path(&codex))?.contains(old));
+        let conn = state_db::open_ro(&codex)?;
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        drop(conn);
+        fs::remove_dir_all(codex)?;
+        Ok(())
+    }
+
+    #[test]
     fn conflicting_family_mapping_causes_zero_destructive_changes() -> AppResult<()> {
         let codex = temp_dir("codex-delete-family-conflict");
         let family_id = "family-conflict";
@@ -5832,6 +5925,91 @@ mod tests {
     }
 
     #[test]
+    fn dual_db_delete_handles_history_before_realtime_migration_and_honors_log_dir() -> AppResult<()>
+    {
+        let codex = temp_dir("dual-db-legacy-history");
+        let nested = codex.join("sqlite");
+        let custom_logs = codex.join("logs");
+        fs::create_dir_all(&custom_logs)?;
+        fs::write(codex.join("config.toml"), "log_dir = 'logs'\n")?;
+        for (dir, version) in [(&codex, 64), (&nested, 37)] {
+            let state = create_codex_threads_table(dir)?;
+            state.execute_batch(
+                "CREATE TABLE _sqlx_migrations (version INTEGER, success INTEGER);",
+            )?;
+            state.execute("INSERT INTO _sqlx_migrations VALUES (?1, 1)", [version])?;
+            state.execute(
+                "INSERT INTO threads (id, updated_at) VALUES ('old', ?1)",
+                [100 - version],
+            )?;
+            create_thread_history_fixture(dir, &["old", "keep"])?;
+            let history = rusqlite::Connection::open(dir.join("thread_history_1.sqlite"))?;
+            history.execute_batch(
+                "DROP TABLE thread_realtime_items;
+                 CREATE TABLE _sqlx_migrations(version INTEGER PRIMARY KEY, success BOOLEAN);
+                 INSERT INTO _sqlx_migrations VALUES (4, 1);",
+            )?;
+        }
+        for dir in [&codex, &nested, &custom_logs] {
+            rusqlite::Connection::open(dir.join("logs_2.sqlite"))?.execute_batch(
+                "CREATE TABLE logs(thread_id TEXT); INSERT INTO logs VALUES ('old'), ('keep');",
+            )?;
+        }
+        let result = delete_one(&codex, "old")?;
+        assert!(result.ok, "{:?}", result.error);
+        assert_eq!(
+            (
+                result.threads_rows_deleted,
+                result.history_rows_deleted,
+                result.logs_rows_deleted
+            ),
+            (1, 3, 1)
+        );
+        for (dir, count) in [(&codex, 0), (&nested, 1)] {
+            for (name, table, key) in [
+                ("state_5", "threads", "id"),
+                ("thread_history_1", "thread_turns", "thread_id"),
+            ] {
+                let db = rusqlite::Connection::open(dir.join(format!("{name}.sqlite")))?;
+                assert_eq!(
+                    db.query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE {key}='old'"),
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    count
+                );
+            }
+        }
+        for dir in [&codex, &nested, &custom_logs] {
+            let db = rusqlite::Connection::open(dir.join("logs_2.sqlite"))?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM logs", [], |r| r.get::<_, i64>(0))?,
+                if dir == &custom_logs { 1 } else { 2 }
+            );
+        }
+        fs::remove_dir_all(codex)?;
+        Ok(())
+    }
+
+    #[test]
+    fn delete_rejects_missing_realtime_table_after_its_migration() -> AppResult<()> {
+        let codex = temp_dir("codex-delete-missing-realtime");
+        let rollout = archive_fixture(&codex);
+        create_thread_history_fixture(&codex, &[ARCHIVE_TEST_ID])?;
+        rusqlite::Connection::open(codex.join("thread_history_1.sqlite"))?.execute_batch(
+            "DROP TABLE thread_realtime_items;
+             CREATE TABLE _sqlx_migrations(version INTEGER PRIMARY KEY, success BOOLEAN);
+             INSERT INTO _sqlx_migrations VALUES (5, 1);",
+        )?;
+        let error = delete_one(&codex, ARCHIVE_TEST_ID).unwrap_err();
+        assert!(error.to_string().contains("thread_realtime_items"));
+        assert!(rollout.exists());
+        fs::remove_dir_all(codex)?;
+        Ok(())
+    }
+
+    #[test]
     fn delete_rejects_incomplete_thread_history_schema_without_mutation() -> AppResult<()> {
         let codex = temp_dir("codex-delete-broken-history-schema");
         let rollout = archive_fixture(&codex);
@@ -5984,7 +6162,7 @@ mod tests {
         )?;
 
         assert_eq!(outcomes.len(), 2);
-        assert!(outcomes.iter().all(|outcome| outcome.result.ok));
+        assert!(outcomes.iter().all(|outcome| outcome.ok));
         assert!(!parent_rollout.exists());
         assert!(!child_rollout.exists());
         fs::remove_dir_all(&codex).ok();
@@ -6386,6 +6564,11 @@ mod tests {
     #[test]
     fn move_paginated_session_guards_history_base_parent_and_invalidates_projection_and_turn_metadata(
     ) -> AppResult<()> {
+        check_paginated_move_projection(true)?;
+        check_paginated_move_projection(false)
+    }
+
+    fn check_paginated_move_projection(realtime: bool) -> AppResult<()> {
         use rusqlite::Connection;
         let codex = temp_dir("move-paginated-guard-and-invalidate");
         let old_dir = codex.join("work-old");
@@ -6496,6 +6679,13 @@ mod tests {
                  INSERT INTO thread_items VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a242', 't1', 'i1');
                  INSERT INTO thread_history_projection_state VALUES ('01a273f9-74d5-7c13-b6b2-0b3f8482a242', 120, 2);",
             )?;
+            if !realtime {
+                hist.execute_batch(
+                    "DROP TABLE thread_realtime_items;
+                     CREATE TABLE _sqlx_migrations(version INTEGER PRIMARY KEY, success BOOLEAN);
+                     INSERT INTO _sqlx_migrations VALUES (4, 1);",
+                )?;
+            }
         }
         {
             let tm = Connection::open(codex.join("turn_metadata_1.sqlite"))?;
@@ -6578,6 +6768,58 @@ mod tests {
     }
 
     #[test]
+    fn dual_db_delete_does_not_rediscover_a_stale_row_after_refresh() -> AppResult<()> {
+        let removed = "01a273f9-74d5-7c13-b6b2-0b3f8482a288";
+        let kept = "01a273f9-74d5-7c13-b6b2-0b3f8482a289";
+        for nested_newer in [true, false] {
+            let codex = temp_dir("delete-dual-refresh");
+            let nested = codex.join("sqlite");
+            fs::create_dir_all(codex.join("sessions"))?;
+            let (primary, secondary) = if nested_newer {
+                (&nested, &codex)
+            } else {
+                (&codex, &nested)
+            };
+            for (dir, updated) in [(primary, 3000), (secondary, 2000)] {
+                let state = create_codex_threads_table(dir)?;
+                insert_activity_fixture(&state, &codex, removed, updated)?;
+                let kept_time = if dir == secondary && nested_newer {
+                    1800
+                } else {
+                    1000
+                };
+                insert_activity_fixture(&state, &codex, kept, kept_time)?;
+            }
+            let survivor = codex.join("sessions").join(format!("rollout-{kept}.jsonl"));
+            fs::write(
+                survivor.with_extension("jsonl.zst"),
+                zstd::stream::encode_all(fs::read(&survivor)?.as_slice(), 3)?,
+            )?;
+            fs::remove_file(&survivor)?;
+            assert_eq!(&paths::codex_sqlite_dir(&codex)?, primary);
+            let before = fs::read(secondary.join("state_5.sqlite"))?;
+            let result = codex_delete::delete_codex_artifacts(&codex, removed)?;
+            assert!(result.ok, "{:?}", result.error);
+            assert_eq!(
+                &paths::codex_sqlite_dir(&codex)?,
+                primary,
+                "deleted thread must not reappear from stale database"
+            );
+            assert_eq!(fs::read(secondary.join("state_5.sqlite"))?, before);
+            let last = codex_delete::delete_codex_artifacts(&codex, kept)?;
+            assert!(last.ok, "{:?}", last.error);
+            assert_eq!(&paths::codex_sqlite_dir(&codex)?, primary);
+            // 另一个库产生有实际文件的新会话后，应仍能正常切换。
+            let state = rusqlite::Connection::open(secondary.join("state_5.sqlite"))?;
+            insert_activity_fixture(&state, &codex, "other-new", 4000)?;
+            drop(state);
+            assert_eq!(&paths::codex_sqlite_dir(&codex)?, secondary);
+            fs::remove_dir_all(codex)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dual_db_delete_keeps_secondary_cleanup_in_the_original_database_directory() -> AppResult<()>
     {
         use rusqlite::Connection;
@@ -6596,7 +6838,7 @@ mod tests {
         }
         assert_eq!(paths::codex_sqlite_dir(&codex)?, codex);
         let outcome = codex_delete::delete_codex_artifacts(&codex, id)?;
-        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(outcome.ok, "{:?}", outcome.error);
         for (dir, expected) in [(&nested, 1), (&codex, 0)] {
             let queue = Connection::open(dir.join("queue_1.sqlite"))?;
             let count: i64 =
@@ -6693,7 +6935,7 @@ mod tests {
         }
 
         let outcome = codex_delete::delete_codex_artifacts(&codex, id)?;
-        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(outcome.ok, "{:?}", outcome.error);
         assert!(!rollout.exists());
 
         let state = Connection::open(codex.join("state_5.sqlite"))?;

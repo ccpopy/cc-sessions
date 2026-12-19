@@ -1821,7 +1821,13 @@ fn paginated_native_fixture_command() {
     if action == "diagnose-damage" {
         let before = fs::read(&path).unwrap();
         let capability = inspect_edit_capability("codex", path.to_str().unwrap()).unwrap();
-        assert!(!capability.diagnostics.is_empty());
+        let affected = capability
+            .content_mappings
+            .iter()
+            .find(|detail| detail.item_id == "user-1")
+            .expect("missing context must be reported on the affected message");
+        assert_eq!(affected.reason_code.as_deref(), Some("MISSING_CONTEXT"));
+        assert!(!affected.operations.delete_message.supported);
         let target = load_file(&path)
             .unwrap()
             .parsed

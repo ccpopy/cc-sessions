@@ -4,7 +4,9 @@
 //! account / token / session_share.secret 等与单会话无关或敏感的数据。快照因此按目标
 //! 数据库的实际 schema 动态读取会话拥有的行，导入时再取源/目标列交集。
 
-use std::collections::HashSet;
+mod media;
+
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -18,17 +20,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{ImportMode, MoveSessionCwdReport};
+use crate::opencode_sessions::{descendant_session_ids, session_table_for_id};
 
 const SNAPSHOT_VERSION: u32 = 1;
 const SESSION_TABLE: &str = "session";
+const SESSION_TABLE_V2: &str = "session_v2";
+const SESSION_TABLES: [&str; 2] = [SESSION_TABLE, SESSION_TABLE_V2];
 const SENSITIVE_OR_SHARED_TABLES: &[&str] = &[
     "account",
     "account_state",
     "control_account",
+    "credential",
+    "env_secret",
     "permission",
     "project",
     "project_directory",
     "session_share",
+    // 2.x 的这些表虽然也记录 session_id，但属于本机任务、发布记录和执行缓存。
+    "automation",
+    "artifact",
+    "job",
+    "session_inbox",
+    "codemode_repl_session",
+    "codemode_repl_blob_ref",
+    "codemode_repl_blob",
     "workspace",
     "__drizzle_migrations",
     "sqlite_sequence",
@@ -62,6 +77,8 @@ pub struct OpenCodeSessionSnapshot {
     pub tables: Vec<OpenCodeTableSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blob_files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +108,7 @@ impl ColumnInfo {
 enum SessionFilter {
     Session,
     Aggregate,
-    Message(Vec<String>),
+    Values(&'static str, Vec<String>),
 }
 
 pub fn export_snapshot(data_dir: &Path, session_id: &str) -> AppResult<OpenCodeSessionSnapshot> {
@@ -99,10 +116,11 @@ pub fn export_snapshot(data_dir: &Path, session_id: &str) -> AppResult<OpenCodeS
     let db = crate::opencode_sessions::database_path(data_dir);
     let mut connection = open_readonly(&db)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let tables = session_owned_tables(&transaction, session_id)?;
+    let mut tables = session_owned_tables(&transaction, session_id)?;
+    let blob_files = media::export(&transaction, data_dir, session_id, &mut tables)?;
     let session = tables
         .iter()
-        .find(|table| table.name == SESSION_TABLE)
+        .find(|table| SESSION_TABLES.contains(&table.name.as_str()))
         .ok_or_else(|| AppError::NotFound(format!("OpenCode 会话不存在: {session_id}")))?;
     let row = session
         .rows
@@ -121,6 +139,7 @@ pub fn export_snapshot(data_dir: &Path, session_id: &str) -> AppResult<OpenCodeS
         source_updated_at,
         tables,
         session_diff,
+        blob_files,
     };
     validate_snapshot(&snapshot)?;
     transaction.commit()?;
@@ -165,48 +184,52 @@ pub fn import_snapshot(
     target_cwd: Option<&str>,
     mode: &ImportMode,
 ) -> AppResult<SnapshotImportOutcome> {
-    validate_snapshot(snapshot)?;
+    let root_table = validate_snapshot(snapshot)?;
     let db = crate::opencode_sessions::database_path(data_dir);
     let mut connection = open_writable(&db)?;
     connection.execute_batch("PRAGMA foreign_keys = ON")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing = session_state(&transaction, &snapshot.session_id)?;
-    if let Some((_, local_updated_at, _)) = existing.as_ref() {
-        match mode {
-            ImportMode::Skip => {
-                return Ok(SnapshotImportOutcome {
-                    written: false,
-                    skipped_reason: Some("本地已存在，Skip 模式".into()),
-                    target_cwd: target_cwd.unwrap_or(&snapshot.source_cwd).to_string(),
-                    target_project_id: existing
-                        .as_ref()
-                        .map(|value| value.2.clone())
-                        .unwrap_or_default(),
-                    requires_project_open: false,
-                });
-            }
+    if !table_exists(&transaction, root_table)? {
+        return Err(AppError::Other(format!(
+            "OpenCode 目标数据库缺少 {root_table} 表，无法完整导入会话"
+        )));
+    }
+    if session_table_for_id(&transaction, &snapshot.session_id)?
+        .is_some_and(|name| name != root_table)
+    {
+        return Err(AppError::Other(
+            "OpenCode 目标库已存在另一种格式的同 ID 会话，未覆盖".into(),
+        ));
+    }
+    let existing = session_state(&transaction, &snapshot.session_id, root_table)?;
+    if let Some((_, local_updated_at, local_project)) = &existing {
+        let skipped_reason = match mode {
+            ImportMode::Skip => Some("本地已存在，Skip 模式".into()),
             ImportMode::KeepLocal if *local_updated_at >= snapshot.source_updated_at => {
-                return Ok(SnapshotImportOutcome {
-                    written: false,
-                    skipped_reason: Some(format!(
-                        "本地会话更新时间不早于 Bundle（local={local_updated_at}, bundle={}）",
-                        snapshot.source_updated_at
-                    )),
-                    target_cwd: target_cwd.unwrap_or(&snapshot.source_cwd).to_string(),
-                    target_project_id: existing
-                        .as_ref()
-                        .map(|value| value.2.clone())
-                        .unwrap_or_default(),
-                    requires_project_open: false,
-                });
+                Some(format!(
+                    "本地会话更新时间不早于 Bundle（local={local_updated_at}, bundle={}）",
+                    snapshot.source_updated_at
+                ))
             }
-            ImportMode::KeepLocal | ImportMode::Overwrite => {}
+            ImportMode::KeepLocal | ImportMode::Overwrite => None,
+        };
+        if skipped_reason.is_some() {
+            return Ok(SnapshotImportOutcome {
+                written: false,
+                skipped_reason,
+                target_cwd: target_cwd.unwrap_or(&snapshot.source_cwd).to_string(),
+                target_project_id: local_project.clone(),
+                requires_project_open: false,
+            });
+        }
+        if root_table == SESSION_TABLE_V2 {
+            ensure_transfer_ready(&transaction, &snapshot.session_id)?;
         }
     }
 
-    let target_cwd = normalize_target_cwd(target_cwd.unwrap_or(&snapshot.source_cwd))?;
-    let target = resolve_target_project(&transaction, &target_cwd, existing.as_ref())?;
+    let target_cwd = storage_cwd(root_table, target_cwd.unwrap_or(&snapshot.source_cwd))?;
+    let target = resolve_target_project(&transaction, root_table, &target_cwd, existing.as_ref())?;
     delete_session_owned_rows(&transaction, &snapshot.session_id)?;
     insert_snapshot_rows(
         &transaction,
@@ -215,26 +238,33 @@ pub fn import_snapshot(
         &target.project_id,
         &target.worktree,
     )?;
-    persist_project_directory(&transaction, &target.project_id, &target_cwd)?;
+    if root_table == SESSION_TABLE {
+        persist_project_directory(&transaction, &target.project_id, &target_cwd)?;
+    }
     ensure_foreign_keys(&transaction)?;
     verify_import(
         &transaction,
+        root_table,
         &snapshot.session_id,
         &target_cwd,
         &target.project_id,
     )?;
     let mut journal = crate::mutation_journal::MutationJournal::default();
-    if let Some(content) = snapshot.session_diff.as_deref() {
-        let path = session_diff_file_path(data_dir, &snapshot.session_id)?;
-        if let Err(error) = write_session_diff(data_dir, &path, content, &mut journal) {
-            return Err(
-                crate::mutation_journal::rollback_transaction_with_compensation(
-                    transaction,
-                    journal,
-                    error,
-                ),
-            );
+    let files = media::restore(data_dir, snapshot, &mut journal).and_then(|()| {
+        if let Some(content) = snapshot.session_diff.as_deref() {
+            let path = session_diff_file_path(data_dir, &snapshot.session_id)?;
+            write_session_diff(data_dir, &path, content, &mut journal)?;
         }
+        Ok(())
+    });
+    if let Err(error) = files {
+        return Err(
+            crate::mutation_journal::rollback_transaction_with_compensation(
+                transaction,
+                journal,
+                error,
+            ),
+        );
     }
     crate::mutation_journal::commit_transaction_with_compensation(transaction, journal)?;
 
@@ -266,23 +296,25 @@ pub fn move_session_cwd(
     target_cwd: &str,
 ) -> AppResult<MoveSessionCwdReport> {
     validate_session_id(session_id)?;
-    let target_cwd = normalize_target_cwd(target_cwd)?;
     let db = crate::opencode_sessions::database_path(data_dir);
     let mut connection = open_writable(&db)?;
     connection.execute_batch("PRAGMA foreign_keys = ON")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = session_state(&transaction, session_id)?
+    let root_table = session_table_for_id(&transaction, session_id)?
+        .ok_or_else(|| AppError::NotFound(format!("OpenCode 会话不存在: {session_id}")))?;
+    let target_cwd = storage_cwd(root_table, target_cwd)?;
+    let existing = session_state(&transaction, session_id, root_table)?
         .ok_or_else(|| AppError::NotFound(format!("OpenCode 会话不存在: {session_id}")))?;
     let old_cwd = existing.0.clone();
-    let target = resolve_target_project(&transaction, &target_cwd, Some(&existing))?;
-    let ids = descendant_session_ids(&transaction, session_id)?;
+    let target = resolve_target_project(&transaction, root_table, &target_cwd, Some(&existing))?;
+    let ids = descendant_session_ids(&transaction, root_table, session_id)?;
     if ids.is_empty() {
         return Err(AppError::NotFound(format!(
             "OpenCode 会话不存在: {session_id}"
         )));
     }
 
-    let columns = table_columns(&transaction, SESSION_TABLE)?;
+    let columns = table_columns(&transaction, root_table)?;
     let has_path = columns.iter().any(|column| column.name == "path");
     let has_workspace = columns.iter().any(|column| column.name == "workspace_id");
     let relative_path = has_path
@@ -311,16 +343,24 @@ pub fn move_session_cwd(
         values.push(SqliteValue::Text(id.clone()));
         let sql = format!(
             "UPDATE {} SET {} WHERE id = ?{}",
-            quote_ident(SESSION_TABLE)?,
+            quote_ident(root_table)?,
             sets.join(", "),
             values.len()
         );
         updated = updated
             .saturating_add(transaction.execute(&sql, params_from_iter(values.iter()))? as u32);
     }
-    persist_project_directory(&transaction, &target.project_id, &target_cwd)?;
+    if root_table == SESSION_TABLE {
+        persist_project_directory(&transaction, &target.project_id, &target_cwd)?;
+    }
     ensure_foreign_keys(&transaction)?;
-    verify_import(&transaction, session_id, &target_cwd, &target.project_id)?;
+    verify_import(
+        &transaction,
+        root_table,
+        session_id,
+        &target_cwd,
+        &target.project_id,
+    )?;
     transaction.commit()?;
 
     Ok(MoveSessionCwdReport {
@@ -338,11 +378,41 @@ pub fn move_session_cwd(
     })
 }
 
+// 原生客户端重启后会继续处理挂起的执行和未投递的消息，不能随备份复制或覆盖。
+fn ensure_transfer_ready(db: &Connection, id: &str) -> AppResult<()> {
+    let pending = table_exists(db, "session_inbox")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_inbox WHERE session_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let suspended = table_columns(db, SESSION_TABLE_V2)?
+        .iter()
+        .any(|c| c.name == "time_suspended")
+        && db.query_row(
+            "SELECT time_suspended IS NOT NULL FROM session_v2 WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if pending || suspended {
+        return Err(AppError::Other(
+            "[SESSION_BUSY] OpenCode 会话仍有待处理消息或挂起任务，请在原客户端处理完成后重试"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn session_owned_tables(
     connection: &Connection,
     session_id: &str,
 ) -> AppResult<Vec<OpenCodeTableSnapshot>> {
     let names = table_names(connection)?;
+    let root_table = session_table_for_id(connection, session_id)?
+        .ok_or_else(|| AppError::NotFound(format!("OpenCode 会话不存在: {session_id}")))?;
+    if root_table == SESSION_TABLE_V2 {
+        ensure_transfer_ready(connection, session_id)?;
+    }
     let mut filters = Vec::new();
     let mut message_ids = Vec::new();
     for msg_table in ["message", "session_message"] {
@@ -365,7 +435,9 @@ fn session_owned_tables(
     }
 
     for name in names {
-        if SENSITIVE_OR_SHARED_TABLES.contains(&name.as_str()) {
+        if SENSITIVE_OR_SHARED_TABLES.contains(&name.as_str())
+            || matches!(name.as_str(), "blob" | "blob_v2")
+        {
             continue;
         }
         let columns = table_columns(connection, &name)?;
@@ -373,18 +445,14 @@ fn session_owned_tables(
             .iter()
             .map(|column| column.name.as_str())
             .collect::<HashSet<_>>();
-        let filter = if name == SESSION_TABLE {
-            column_names
-                .contains("id")
-                .then_some(SessionFilter::Session)
-        } else if column_names.contains("session_id") {
+        let filter = if name == root_table || column_names.contains("session_id") {
             Some(SessionFilter::Session)
         } else if matches!(name.as_str(), "event" | "event_sequence")
             && column_names.contains("aggregate_id")
         {
             Some(SessionFilter::Aggregate)
         } else if column_names.contains("message_id") && !message_ids.is_empty() {
-            Some(SessionFilter::Message(message_ids.clone()))
+            Some(SessionFilter::Values("message_id", message_ids.clone()))
         } else {
             None
         };
@@ -397,17 +465,7 @@ fn session_owned_tables(
     let mut out = Vec::new();
     for (_, name, columns, filter) in filters {
         let table = read_table_rows(connection, &name, &columns, filter, session_id)?;
-        if name == SESSION_TABLE && table.rows.len() != 1 {
-            if table.rows.is_empty() {
-                return Err(AppError::NotFound(format!(
-                    "OpenCode 会话不存在: {session_id}"
-                )));
-            }
-            return Err(AppError::Other(format!(
-                "OpenCode session 表出现重复 ID: {session_id}"
-            )));
-        }
-        if name == SESSION_TABLE || !table.rows.is_empty() {
+        if !table.rows.is_empty() {
             out.push(table);
         }
     }
@@ -427,7 +485,7 @@ fn read_table_rows(
         .collect::<AppResult<Vec<_>>>()?;
     let table_ident = quote_ident(table)?;
     let (sql, values) = match filter {
-        SessionFilter::Session if table == SESSION_TABLE => (
+        SessionFilter::Session if SESSION_TABLES.contains(&table) => (
             format!(
                 "SELECT {} FROM {table_ident} WHERE id = ?1",
                 names.join(", ")
@@ -448,14 +506,14 @@ fn read_table_rows(
             ),
             vec![SqliteValue::Text(session_id.to_string())],
         ),
-        SessionFilter::Message(ids) => {
+        SessionFilter::Values(key, ids) => {
             let placeholders = (1..=ids.len())
                 .map(|index| format!("?{index}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             (
                 format!(
-                    "SELECT {} FROM {table_ident} WHERE message_id IN ({placeholders})",
+                    "SELECT {} FROM {table_ident} WHERE {key} IN ({placeholders})",
                     names.join(", ")
                 ),
                 ids.into_iter().map(SqliteValue::Text).collect(),
@@ -491,7 +549,17 @@ fn insert_snapshot_rows(
     for table in tables {
         let required = matches!(
             table.name.as_str(),
-            SESSION_TABLE | "message" | "part" | "session_message"
+            SESSION_TABLE
+                | SESSION_TABLE_V2
+                | "message"
+                | "part"
+                | "session_message"
+                | "session_part"
+                | "blob_v2"
+                | "blob"
+                | "blob_ref_v2"
+                | "blob_ref"
+                | "session_asset"
         );
         if !table_exists(transaction, &table.name)? {
             if required && !table.rows.is_empty() {
@@ -556,11 +624,14 @@ fn insert_snapshot_rows(
         let conflict_columns =
             conflict_target_columns(transaction, &table.name, &target_columns, &selected)?;
         for row in &table.rows {
+            if media::already_stored(transaction, table, row)? {
+                continue;
+            }
             let mut values = selected
                 .iter()
                 .map(|(index, _)| sqlite_value(&row[*index]))
                 .collect::<AppResult<Vec<_>>>()?;
-            if table.name == SESSION_TABLE {
+            if SESSION_TABLES.contains(&table.name.as_str()) {
                 for (position, (_, name)) in selected.iter().enumerate() {
                     values[position] = match name.as_str() {
                         "project_id" => SqliteValue::Text(target_project_id.to_string()),
@@ -648,6 +719,11 @@ fn insert_row(
         .map(|index| format!("?{index}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // 同一会话可以更新已有消息。不同会话即使消息 ID 相同也不能改挂。
+    let owner = selected.iter().map(|(_, name)| name.as_str()).find(|name| {
+        matches!(*name, "session_id" | "aggregate_id")
+            && !conflict_columns.iter().any(|key| key == name)
+    });
     let conflict = if !conflict_columns.is_empty() {
         let conflict_set: HashSet<&str> = conflict_columns.iter().map(String::as_str).collect();
         let quoted_conflict = conflict_columns
@@ -665,8 +741,11 @@ fn insert_row(
         if updates.is_empty() {
             format!(" ON CONFLICT({quoted_conflict}) DO NOTHING")
         } else {
+            let guard = owner
+                .map(|key| format!(" WHERE {key} IS excluded.{key}"))
+                .unwrap_or_default();
             format!(
-                " ON CONFLICT({quoted_conflict}) DO UPDATE SET {}",
+                " ON CONFLICT({quoted_conflict}) DO UPDATE SET {}{guard}",
                 updates.join(", ")
             )
         }
@@ -674,13 +753,17 @@ fn insert_row(
         String::new()
     };
     let sql = format!(
-        "INSERT INTO {} ({}) VALUES ({}){}",
+        "INSERT OR ABORT INTO {} ({}) VALUES ({}){}",
         quote_ident(table)?,
         columns.join(", "),
         placeholders,
         conflict
     );
-    transaction.execute(&sql, params_from_iter(values.iter()))?;
+    if transaction.execute(&sql, params_from_iter(values.iter()))? == 0 && owner.is_some() {
+        return Err(AppError::Other(format!(
+            "OpenCode 表 {table} 中已有相同标识的记录，已取消导入，未覆盖其他会话"
+        )));
+    }
     Ok(())
 }
 
@@ -690,7 +773,8 @@ fn delete_session_owned_rows(
 ) -> AppResult<()> {
     let mut tables = table_names(transaction)?
         .into_iter()
-        .filter(|name| name != SESSION_TABLE)
+        .filter(|name| !SESSION_TABLES.contains(&name.as_str()))
+        .filter(|name| !matches!(name.as_str(), "blob" | "blob_v2"))
         .filter(|name| !SENSITIVE_OR_SHARED_TABLES.contains(&name.as_str()))
         .collect::<Vec<_>>();
     tables.sort_by_key(|name| std::cmp::Reverse(table_priority(name)));
@@ -732,6 +816,7 @@ struct TargetProject {
 
 fn resolve_target_project(
     connection: &Connection,
+    root_table: &str,
     target_cwd: &str,
     existing: Option<&(String, i64, String)>,
 ) -> AppResult<TargetProject> {
@@ -743,7 +828,20 @@ fn resolve_target_project(
         });
     }
 
-    if let Some(project_id) = project_id_for_directory(connection, target_cwd)? {
+    let mut project_id = project_id_for_directory(connection, target_cwd)?;
+    if project_id.is_none() && root_table == SESSION_TABLE_V2 {
+        // OpenCode 2.x 记录仓库根目录，子目录不应在 project_directory 中注册为独立工作树。
+        let cwd = Path::new(target_cwd);
+        if let Some(root) = cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists() || dir.join(".hg").exists())
+        {
+            if root != cwd {
+                project_id = project_id_for_directory(connection, &root.to_string_lossy())?;
+            }
+        }
+    }
+    if let Some(project_id) = project_id {
         let worktree =
             project_worktree(connection, &project_id)?.unwrap_or_else(|| target_cwd.into());
         return Ok(TargetProject {
@@ -766,7 +864,7 @@ fn resolve_target_project(
     }
     if !project_exists(connection, "global")? {
         return Err(AppError::Other(
-            "OpenCode 数据库缺少 global 项目，请先正常启动一次 OpenCode 后重试".into(),
+            "OpenCode 中未找到目标项目，请先在 OpenCode 中打开目标工作目录后重试".into(),
         ));
     }
     Ok(TargetProject {
@@ -899,11 +997,9 @@ fn persist_project_directory(
 fn session_state(
     connection: &Connection,
     session_id: &str,
+    table: &str,
 ) -> AppResult<Option<(String, i64, String)>> {
-    if !table_exists(connection, SESSION_TABLE)? {
-        return Err(AppError::Other("OpenCode 数据库缺少 session 表".into()));
-    }
-    let columns = table_columns(connection, SESSION_TABLE)?;
+    let columns = table_columns(connection, table)?;
     let names = columns
         .iter()
         .map(|column| column.name.as_str())
@@ -922,7 +1018,7 @@ fn session_state(
     };
     connection
         .query_row(
-            &format!("SELECT directory, {updated}, project_id FROM session WHERE id = ?1"),
+            &format!("SELECT directory, {updated}, project_id FROM {table} WHERE id = ?1"),
             [session_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -930,31 +1026,16 @@ fn session_state(
         .map_err(Into::into)
 }
 
-fn descendant_session_ids(connection: &Connection, session_id: &str) -> AppResult<Vec<String>> {
-    let columns = table_columns(connection, SESSION_TABLE)?;
-    if !columns.iter().any(|column| column.name == "parent_id") {
-        return Ok(vec![session_id.to_string()]);
-    }
-    let mut statement = connection.prepare(
-        "WITH RECURSIVE descendants(id) AS (
-            SELECT id FROM session WHERE id = ?1
-            UNION ALL
-            SELECT child.id FROM session child JOIN descendants parent ON child.parent_id = parent.id
-         ) SELECT id FROM descendants",
-    )?;
-    let rows = statement.query_map([session_id], |row| row.get::<_, String>(0))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-}
-
 fn verify_import(
     connection: &Connection,
+    table: &str,
     session_id: &str,
     cwd: &str,
     project_id: &str,
 ) -> AppResult<()> {
     let found = connection
         .query_row(
-            "SELECT directory, project_id FROM session WHERE id = ?1",
+            &format!("SELECT directory, project_id FROM {table} WHERE id = ?1"),
             [session_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -972,7 +1053,7 @@ fn verify_import(
     }
 }
 
-fn validate_snapshot(snapshot: &OpenCodeSessionSnapshot) -> AppResult<()> {
+fn validate_snapshot(snapshot: &OpenCodeSessionSnapshot) -> AppResult<&str> {
     if snapshot.version != SNAPSHOT_VERSION {
         return Err(AppError::Other(format!(
             "不支持的 OpenCode 快照版本: {}",
@@ -981,12 +1062,12 @@ fn validate_snapshot(snapshot: &OpenCodeSessionSnapshot) -> AppResult<()> {
     }
     validate_session_id(&snapshot.session_id)?;
     let mut seen = HashSet::new();
-    let mut session_rows = 0usize;
+    let mut root_table = None;
     for table in &snapshot.tables {
         quote_ident(&table.name)?;
-        if SENSITIVE_OR_SHARED_TABLES.contains(&table.name.as_str()) {
+        if SENSITIVE_OR_SHARED_TABLES.contains(&table.name.to_ascii_lowercase().as_str()) {
             return Err(AppError::Other(format!(
-                "OpenCode 快照包含敏感或共享表: {}",
+                "OpenCode 快照包含敏感、共享或本机运行状态表: {}",
                 table.name
             )));
         }
@@ -1016,30 +1097,58 @@ fn validate_snapshot(snapshot: &OpenCodeSessionSnapshot) -> AppResult<()> {
                 table.name
             )));
         }
-        if table.name == SESSION_TABLE {
-            session_rows = table.rows.len();
-            let id_index = table
-                .columns
-                .iter()
-                .position(|column| column == "id")
-                .ok_or_else(|| AppError::Other("OpenCode 快照 session 表缺少 id".into()))?;
-            if table.rows.first().and_then(|row| match &row[id_index] {
-                SnapshotValue::Text(value) => Some(value.as_str()),
-                _ => None,
-            }) != Some(snapshot.session_id.as_str())
+        let owner = match table.name.as_str() {
+            "blob_v2" => None,
+            "event" | "event_sequence" => Some("aggregate_id"),
+            _ if columns.contains("session_id") => Some("session_id"),
+            _ => None,
+        };
+        if let Some(key) = owner {
+            if table.rows.iter().any(|row| {
+                table_text(table, row, key).as_deref() != Some(snapshot.session_id.as_str())
+            }) {
+                return Err(AppError::Other(format!(
+                    "OpenCode 快照表 {} 含其他会话的数据",
+                    table.name
+                )));
+            }
+        }
+        if SESSION_TABLES.contains(&table.name.as_str()) {
+            let [row] = table.rows.as_slice() else {
+                return Err(AppError::Other(format!(
+                    "OpenCode 快照表 {} 应当有一行会话，实际 {} 行",
+                    table.name,
+                    table.rows.len()
+                )));
+            };
+            if root_table.replace(table.name.as_str()).is_some() {
+                return Err(AppError::Other("OpenCode 快照包含多种格式的会话".into()));
+            }
+            if table.name == SESSION_TABLE_V2
+                && table_integer(table, row, "time_suspended").is_some()
             {
+                return Err(AppError::Other(
+                    "OpenCode 快照包含挂起任务，请在原客户端处理完成后重新备份".into(),
+                ));
+            }
+            if table_text(table, row, "id").as_deref() != Some(snapshot.session_id.as_str()) {
                 return Err(AppError::Other(
                     "OpenCode 快照 session 行的 id 与顶层 session_id 不一致".into(),
                 ));
             }
         }
     }
-    if session_rows != 1 {
-        return Err(AppError::Other(format!(
-            "OpenCode 快照必须且只能包含一行 session，实际 {session_rows} 行"
-        )));
+    let root_table = root_table.ok_or_else(|| AppError::Other("OpenCode 快照缺少会话表".into()))?;
+    media::validate(snapshot)?;
+    Ok(root_table)
+}
+
+fn storage_cwd(root_table: &str, raw: &str) -> AppResult<String> {
+    let cwd = normalize_target_cwd(raw)?;
+    if cfg!(windows) && root_table == SESSION_TABLE_V2 {
+        return Ok(cwd.replace('\\', "/"));
     }
-    Ok(())
+    Ok(cwd)
 }
 
 fn normalize_target_cwd(raw: &str) -> AppResult<String> {
@@ -1304,7 +1413,7 @@ fn validate_session_id(session_id: &str) -> AppResult<()> {
 
 fn table_priority(name: &str) -> u8 {
     match name {
-        "session" => 0,
+        SESSION_TABLE | SESSION_TABLE_V2 | "blob_v2" | "blob" => 0,
         "message" | "session_message" | "session_input" | "session_entry" => 1,
         "part" | "todo" | "event_sequence" => 2,
         "event" => 3,
@@ -1383,6 +1492,309 @@ mod tests {
              CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
              CREATE TABLE event (id TEXT PRIMARY KEY, aggregate_id TEXT NOT NULL REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE, seq INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);"
         ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_split_session_backup_move_and_restore_in_mixed_database() -> AppResult<()> {
+        let root = temp_dir("split");
+        let cwd = root.join("project");
+        fs::create_dir(&cwd)?;
+        create_db(&root, true)?;
+        seed(&root, &cwd)?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&root))?;
+        db.execute_batch(
+            r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY,project_id TEXT,parent_id TEXT,directory TEXT,title TEXT,time_updated INTEGER);
+               CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT REFERENCES session_v2(id) ON DELETE CASCADE,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+               CREATE TABLE session_part (message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE,session_id TEXT REFERENCES session_v2(id) ON DELETE CASCADE,ordinal INTEGER,type TEXT,data TEXT,PRIMARY KEY(message_id,ordinal));"#,
+        )?;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_modern','global',NULL,?1,'Modern',4000)",
+            [cwd.to_string_lossy().as_ref()],
+        )?;
+        db.execute_batch(
+            r#"INSERT INTO session_message VALUES ('msg_a','ses_modern','assistant',1,2000,'{"content":[]}');
+               INSERT INTO session_part VALUES ('msg_a','ses_modern',0,'text','{"type":"text","text":"Reply"}');"#,
+        )?;
+        let snapshot = export_snapshot(&root, "ses_modern")?;
+        assert!(snapshot.tables.iter().any(|t| t.name == "session_part"));
+        let other = root.join("moved");
+        fs::create_dir(&other)?;
+        move_session_cwd(&root, "ses_modern", &other.to_string_lossy())?;
+        assert_eq!(
+            db.query_row("SELECT directory FROM session_v2", [], |r| r
+                .get::<_, String>(0))?,
+            normalize_target_cwd(&other.to_string_lossy())?.replace('\\', "/")
+        );
+        crate::opencode_sessions::delete_session(&root, "ses_modern")?;
+        db.execute_batch(
+            r#"INSERT INTO session_v2 VALUES ('ses_other','global',NULL,'/other','Untouched',5000);
+               INSERT INTO session_message VALUES ('msg_a','ses_other','assistant',1,1000,'{"content":[]}');
+               INSERT INTO session_part VALUES ('msg_a','ses_other',0,'text','{"type":"text","text":"Other reply"}');"#,
+        )?;
+        let conflict = import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite).unwrap_err();
+        assert!(
+            conflict.to_string().contains("未覆盖其他会话"),
+            "{conflict}"
+        );
+        assert_eq!(
+            crate::opencode_sessions::load_preview_events(&db, "ses_other")?[0].text_summary,
+            "Other reply"
+        );
+        assert!(session_table_for_id(&db, "ses_modern")?.is_none());
+        db.execute_batch(
+            "DELETE FROM session_part; DELETE FROM session_message; DELETE FROM session_v2;",
+        )?;
+        assert!(import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite)?.written);
+        assert_eq!(
+            crate::opencode_sessions::load_preview_events(&db, "ses_modern")?[0].text_summary,
+            "Reply"
+        );
+        db.execute_batch("UPDATE session_v2 SET title='Local'; DROP TABLE session_part;")?;
+        let error = import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite).unwrap_err();
+        assert!(error.to_string().contains("session_part"));
+        assert_eq!(
+            db.query_row("SELECT title FROM session_v2", [], |r| r
+                .get::<_, String>(0))?,
+            "Local"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM session WHERE id='ses_test'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_v2_keeps_machine_tasks_local_and_does_not_restore_pending_input() -> AppResult<()> {
+        let root = temp_dir("opencode-local-state");
+        create_db(&root, true)?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&root))?;
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY,project_id TEXT,directory TEXT,title TEXT,time_updated INTEGER,time_suspended INTEGER);
+             CREATE TABLE session_inbox (id TEXT PRIMARY KEY,session_id TEXT,payload TEXT,wake_on_restart INTEGER);",
+        )?;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_2','global',?1,'Saved',42,NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+        let local = [
+            "automation",
+            "job",
+            "artifact",
+            "codemode_repl_session",
+            "codemode_repl_blob_ref",
+        ];
+        for table in local {
+            db.execute_batch(&format!(
+                "CREATE TABLE {table} (session_id TEXT PRIMARY KEY,value TEXT);
+                 INSERT INTO {table} VALUES ('ses_2','source-only');"
+            ))?;
+        }
+        let snapshot = export_snapshot(&root, "ses_2")?;
+        assert!(!serde_json::to_string(&snapshot)?.contains("source-only"));
+        for table in local {
+            db.execute(&format!("UPDATE {table} SET value='target-only'"), [])?;
+        }
+        db.execute("UPDATE session_v2 SET title='Target'", [])?;
+        db.execute(
+            "INSERT INTO session_inbox VALUES ('msg','ses_2','pending',1)",
+            [],
+        )?;
+        assert!(export_snapshot(&root, "ses_2").is_err());
+        assert!(import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite).is_err());
+        assert_eq!(
+            db.query_row("SELECT payload FROM session_inbox", [], |r| r
+                .get::<_, String>(0))?,
+            "pending"
+        );
+        db.execute_batch("DELETE FROM session_inbox; UPDATE session_v2 SET time_suspended=42;")?;
+        assert!(export_snapshot(&root, "ses_2").is_err());
+        assert!(import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite).is_err());
+        assert_eq!(
+            db.query_row("SELECT title FROM session_v2", [], |r| r
+                .get::<_, String>(0))?,
+            "Target"
+        );
+        db.execute("UPDATE session_v2 SET time_suspended=NULL", [])?;
+        assert!(import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite)?.written);
+        assert_eq!(
+            db.query_row("SELECT title FROM session_v2", [], |r| r
+                .get::<_, String>(0))?,
+            "Saved"
+        );
+        for table in local {
+            assert_eq!(
+                db.query_row(&format!("SELECT value FROM {table}"), [], |r| r
+                    .get::<_, String>(0))?,
+                "target-only"
+            );
+        }
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_v2_restores_only_referenced_media_without_replacing_shared_bytes() -> AppResult<()>
+    {
+        let source = temp_dir("media-src");
+        let target = temp_dir("media-dst");
+        for root in [&source, &target] {
+            create_db(root, true)?;
+            let db = Connection::open(crate::opencode_sessions::database_path(root))?;
+            db.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY,project_id TEXT,directory TEXT,time_updated INTEGER);
+                 CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL);
+                 CREATE TABLE blob_ref_v2 (session_id TEXT, message_id TEXT, blob_id TEXT REFERENCES blob_v2(id) ON DELETE CASCADE);
+                 CREATE TABLE blob (hash TEXT PRIMARY KEY, data BLOB NOT NULL);
+                 CREATE TABLE blob_ref (session_id TEXT, message_id TEXT, hash TEXT REFERENCES blob(hash));"
+            )?;
+            fs::create_dir(root.join("blobs"))?;
+        }
+        let bytes = b"cc080 media";
+        let hash = crate::atomic_file::fingerprint_bytes(bytes).sha256_hex();
+        let path = target.join("blobs").join(&hash);
+        fs::write(source.join("blobs").join(&hash), bytes)?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&source))?;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_media','global',?1,100)",
+            [source.to_string_lossy().as_ref()],
+        )?;
+        db.execute(
+            "INSERT INTO blob_v2 VALUES ('shared',NULL,?1), ('unused','ses_media','irrelevant')",
+            [&hash],
+        )?;
+        db.execute(
+            "INSERT INTO blob_ref_v2 VALUES ('ses_media','msg','shared')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO blob VALUES (?1,?2)",
+            rusqlite::params![hash, bytes],
+        )?;
+        db.execute(
+            "INSERT INTO blob_ref VALUES ('ses_media','other',?1)",
+            [&hash],
+        )?;
+        drop(db);
+        let snapshot = export_snapshot(&source, "ses_media")?;
+        let blobs = snapshot
+            .tables
+            .iter()
+            .find(|t| t.name == "blob_v2")
+            .unwrap();
+        assert_eq!(blobs.rows.len(), 1);
+        assert_eq!(
+            table_text(blobs, &blobs.rows[0], "id").as_deref(),
+            Some("shared")
+        );
+        fs::write(&path, b"conflicting local file")?;
+        assert!(restore_snapshot(&target, &snapshot, true).is_err());
+        assert_eq!(fs::read(&path)?, b"conflicting local file");
+        fs::remove_file(&path)?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&target))?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM session_v2", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert!(restore_snapshot(&target, &snapshot, true)?.written);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(
+            db.query_row("SELECT data FROM blob", [], |r| r.get::<_, Vec<u8>>(0))?,
+            bytes
+        );
+        db.execute(
+            "INSERT INTO blob_ref_v2 VALUES ('sibling','msg2','shared')",
+            [],
+        )?;
+        assert!(restore_snapshot(&target, &snapshot, true)?.written);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM blob_ref_v2", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        drop(db);
+        fs::remove_dir_all(source)?;
+        fs::remove_dir_all(target)?;
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_v2_ambiguous_session_id_is_never_mutated() -> AppResult<()> {
+        let root = temp_dir("v2-conflict");
+        create_db(&root, true)?;
+        seed(&root, &root)?;
+        let snapshot = export_snapshot(&root, "ses_test")?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&root))?;
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_archived INTEGER);
+             INSERT INTO session_v2 VALUES ('ses_test', 'new',NULL);",
+        )?;
+        assert!(export_snapshot(&root, "ses_test").is_err());
+        assert!(import_snapshot(&root, &snapshot, None, &ImportMode::Overwrite).is_err());
+        assert!(crate::opencode_sessions::rename_session(&root, "ses_test", "ambiguous").is_err());
+        assert!(crate::opencode_sessions::set_archived(&root, "ses_test", true).is_err());
+        assert!(crate::opencode_sessions::delete_session(&root, "ses_test").is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT title FROM session_v2 WHERE time_archived IS NULL",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "new"
+        );
+        assert_eq!(
+            db.query_row("SELECT title FROM session", [], |r| r.get::<_, String>(0))?,
+            "title"
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_v2_resolves_registered_repo_for_subdirectory_without_global() -> AppResult<()> {
+        let root = temp_dir("v2-project");
+        let cwd = root.join("packages").join("web");
+        fs::create_dir_all(&cwd)?;
+        fs::create_dir(root.join(".git"))?;
+        create_db(&root, true)?;
+        let db = Connection::open(crate::opencode_sessions::database_path(&root))?;
+        db.execute_batch(
+            "DELETE FROM project;
+             CREATE TABLE project_directory (project_id TEXT, directory TEXT);
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT, time_updated INTEGER);
+             INSERT INTO session_v2 VALUES ('ses_modern','repo','/old',NULL,123);"
+        )?;
+        db.execute(
+            "INSERT INTO project VALUES ('repo',?1,'git',1,1,'[]')",
+            [normalize_target_cwd(&root.to_string_lossy())?.replace('\\', "/")],
+        )?;
+        let report = move_session_cwd(&root, "ses_modern", &cwd.to_string_lossy())?;
+        assert_eq!(report.target_project_id.as_deref(), Some("repo"));
+        assert_eq!(
+            db.query_row("SELECT path FROM session_v2", [], |r| r.get::<_, String>(0))?,
+            "packages/web"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM project_directory", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        fs::create_dir(cwd.join(".git"))?;
+        let child = cwd.join("nested");
+        fs::create_dir(&child)?;
+        assert!(move_session_cwd(&root, "ses_modern", &child.to_string_lossy()).is_err());
+        drop(db);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -1579,7 +1991,7 @@ mod tests {
         fs::create_dir_all(target.join("storage/session_diff/ses_test.json"))?;
         assert!(import_snapshot(&target, &snapshot, None, &ImportMode::Overwrite).is_err());
         let db = Connection::open(crate::opencode_sessions::database_path(&target))?;
-        assert!(session_state(&db, "ses_test")?.is_none());
+        assert!(session_state(&db, "ses_test", SESSION_TABLE)?.is_none());
         drop(db);
         for path in [source, target, cwd] {
             fs::remove_dir_all(path)?;

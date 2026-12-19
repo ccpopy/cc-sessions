@@ -1,5 +1,5 @@
 //! Offline Claude forks, following the Agent SDK's session_mutations.py transform.
-//! Upstream: https://github.com/anthropics/claude-agent-sdk-python/blob/f101a76aed20655fde8e2c67cd1002bd7e700c3a/src/claude_agent_sdk/_internal/session_mutations.py
+//! Upstream: https://github.com/anthropics/claude-agent-sdk-python/blob/a1ee24436e8d3e16ef8ae070d48df18142621372/src/claude_agent_sdk/_internal/session_mutations.py
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -108,6 +108,22 @@ fn copy_session(
         Ok(())
     })?;
     Ok((output, destination))
+}
+
+fn remap_kept_message_ids(value: &mut Value, ids: &HashMap<&str, String>) {
+    match value {
+        Value::String(id) => {
+            if let Some(new_id) = ids.get(id.as_str()) {
+                id.clone_from(new_id);
+            }
+        }
+        Value::Array(list) => {
+            for item in list {
+                remap_kept_message_ids(item, ids);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn build_fork(
@@ -264,6 +280,22 @@ fn build_fork(
         forked["parentUuid"] = json!(parent_uuid);
         forked["logicalParentUuid"] = json!(logical_parent);
         forked["sessionId"] = json!(new_id);
+        if let Some(meta) = forked.get_mut("compactMetadata") {
+            for key in ["preservedMessages", "preservedSegment"] {
+                let Some(kept) = meta.get_mut(key).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let Some(anchor) = kept.get("anchorUuid").and_then(Value::as_str) else {
+                    continue;
+                };
+                // 截断在锚点或之前时，官方客户端会跳过找不到原 UUID 的保留段。
+                if uuid_mapping.contains_key(anchor) && cutoff.map(|(_, id)| id) != Some(anchor) {
+                    for field in kept.values_mut() {
+                        remap_kept_message_ids(field, &uuid_mapping);
+                    }
+                }
+            }
+        }
         if forked.get("session_id").is_some() {
             forked["session_id"] = json!(new_id);
         }
@@ -376,6 +408,44 @@ mod tests {
             && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
             && id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
             && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+    }
+
+    #[test]
+    fn compact_fork_relinks_preserved_messages_only_after_the_anchor() -> AppResult<()> {
+        let mut source = source_entries();
+        let boundary = source[8]["uuid"].as_str().unwrap().to_owned();
+        let metadata = json!({
+            "preservedMessages":{"anchorUuid":CUTOFF,"uuids":[FIRST,[ASSISTANT,"unknown"]]},
+            "preservedSegment":{"anchorUuid":CUTOFF,"headUuid":FIRST,"tailUuid":ASSISTANT},
+            "other":{"anchorUuid":CUTOFF},
+        });
+        source[8]["compactMetadata"] = metadata.clone();
+        let fixture = source
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full = build_fork(&fixture, SOURCE_ID, None)?;
+        let meta = &forked_from(&full.entries, &boundary)["compactMetadata"];
+        let new_anchor = &forked_from(&full.entries, CUTOFF)["uuid"];
+        let new_first = &forked_from(&full.entries, FIRST)["uuid"];
+        let new_assistant = &forked_from(&full.entries, ASSISTANT)["uuid"];
+        assert_eq!(&meta["preservedMessages"]["anchorUuid"], new_anchor);
+        assert_eq!(
+            meta["preservedMessages"]["uuids"],
+            json!([new_first, [new_assistant, "unknown"]])
+        );
+        assert_eq!(
+            meta["preservedSegment"],
+            json!({"anchorUuid":new_anchor,"headUuid":new_first,"tailUuid":new_assistant})
+        );
+        assert_eq!(meta["other"], metadata["other"]);
+        let cut = build_fork(&fixture, SOURCE_ID, Some((9, CUTOFF)))?;
+        assert_eq!(
+            forked_from(&cut.entries, &boundary)["compactMetadata"],
+            metadata
+        );
+        Ok(())
     }
 
     #[test]

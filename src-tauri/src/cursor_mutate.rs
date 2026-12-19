@@ -241,7 +241,7 @@ pub(crate) fn cascade_targets(connection: &Connection, root: &str) -> AppResult<
 /// Cursor 自己的 `deleteComposer` 递归的是后者，前者它压根没处理——两个都要跟。
 const CHILD_ID_FIELDS: [&str; 2] = ["subagentComposerIds", "subComposerIds"];
 
-fn child_ids(data: &Value) -> impl Iterator<Item = &str> {
+pub(crate) fn child_ids(data: &Value) -> impl Iterator<Item = &str> {
     CHILD_ID_FIELDS.into_iter().flat_map(move |field| {
         data.get(field)
             .and_then(Value::as_array)
@@ -432,7 +432,7 @@ fn is_plain_path_component(id: &str) -> bool {
 ///
 /// 开关为 false 时 Cursor 读的是 `ItemTable` 里的遗留数组，改表不会有任何效果，
 /// 与其静默无效不如直接报错。
-fn ensure_header_table_is_authoritative(connection: &Connection) -> AppResult<()> {
+pub(crate) fn ensure_header_table_is_authoritative(connection: &Connection) -> AppResult<()> {
     if !cursor_sessions::table_exists(connection, "composerHeaders")? {
         return Err(AppError::Other(
             "这个 Cursor 版本还没有 composerHeaders 表，暂不支持修改会话".into(),
