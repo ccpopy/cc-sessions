@@ -702,15 +702,7 @@ pub fn preview_session_page(
     // Classify the exact immutable bytes already validated for this revision.
     // Reopening the range reparses its entire prefix and requires another full
     // hash to reconcile two observations of a live file.
-    let events = loaded
-        .parsed
-        .iter()
-        .enumerate()
-        .filter_map(|(index, raw)| raw.as_ref().map(|raw| (index, raw)))
-        .skip(offset)
-        .take(limit)
-        .filter_map(|(index, raw)| crate::claude_sessions::classify_preview(index, raw.clone()))
-        .collect();
+    let events = crate::claude_sessions::preview_page_from_parsed(&loaded.parsed, offset, limit);
     Ok(crate::models::PreviewPage {
         events,
         capability: Some(capability),
@@ -1323,6 +1315,46 @@ mod tests {
             .events
             .is_empty());
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn claude_versioned_pages_count_only_preview_events_like_the_timeline() -> AppResult<()> {
+        let path = temp_file("claude-page-offsets");
+        fs::write(
+            &path,
+            r#"{"type":"session-owner"}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"first"}}
+{"type":"api-request-blob"}
+{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":"answer"}}
+{"type":"file-history-snapshot"}
+{"type":"user","uuid":"u2","message":{"role":"user","content":"last"}}
+{"type":"tools-used"}
+"#,
+        )?;
+        let locator = path.to_string_lossy().into_owned();
+        let timeline = preview_session_user_prompts(Some("claude".into()), locator.clone())?;
+        let first = preview_session_page("claude".into(), locator.clone(), 0, 2, None)?;
+        let second = preview_session_page(
+            "claude".into(),
+            locator.clone(),
+            first.events.len(),
+            2,
+            first.capability.map(|c| c.revision),
+        )?;
+        let reference = crate::claude_sessions::preview_range(&locator, 0, usize::MAX)?;
+        fs::remove_file(path)?;
+
+        assert_eq!(first.events.len(), 2, "a short page signals end of session");
+        assert_eq!(second.events.len(), 1);
+        let events = [first.events, second.events].concat();
+        assert_eq!(
+            serde_json::to_value(&events)?,
+            serde_json::to_value(reference)?
+        );
+        assert_eq!(timeline.total_events, events.len());
+        assert_eq!(timeline.prompts.len(), 2);
+        assert_eq!(events[timeline.prompts[1].offset].index, 5);
         Ok(())
     }
 

@@ -804,35 +804,56 @@ fn parse_session(path: &Path, cancel: Option<&AtomicBool>) -> AppResult<Option<S
     }))
 }
 
+fn preview_kind(raw: &Value) -> Option<&str> {
+    let kind = raw.get("type").and_then(Value::as_str).unwrap_or("message");
+    (!is_claude_internal_noise_type(kind)).then_some(kind)
+}
+
+pub(crate) fn preview_page_from_parsed(
+    parsed: &[Option<Value>],
+    offset: usize,
+    limit: usize,
+) -> Vec<PreviewEvent> {
+    // 分页和时间线都按预览事件计数。保留原始行号，只复制当前页的数据。
+    parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let raw = row.as_ref()?;
+            Some((index, raw, preview_kind(raw)?))
+        })
+        .skip(offset)
+        .take(limit)
+        .map(|(index, raw, kind)| build_preview(index, raw.clone(), kind.to_owned()))
+        .collect()
+}
+
 pub(crate) fn classify_preview(index: usize, raw: Value) -> Option<PreviewEvent> {
+    let kind = preview_kind(&raw)?.to_owned();
+    Some(build_preview(index, raw, kind))
+}
+
+fn build_preview(index: usize, raw: Value, kind: String) -> PreviewEvent {
     let timestamp = raw
         .get("timestamp")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let kind = raw
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("message")
-        .to_string();
-    if is_claude_internal_noise_type(&kind) {
-        return None;
-    }
     if raw.get("isMeta").and_then(Value::as_bool) == Some(true) {
-        return Some(PreviewEvent {
+        return PreviewEvent {
             index,
             timestamp,
             role: "meta".into(),
             kind,
             text_summary: claude_non_message_summary(&raw),
             raw,
-        });
+        };
     }
     let Some(message) = raw
         .get("message")
         .filter(|_| matches!(kind.as_str(), "user" | "assistant" | "message"))
     else {
-        return Some(PreviewEvent {
+        return PreviewEvent {
             index,
             timestamp,
             role: if matches!(kind.as_str(), "summary" | "custom-title" | "ai-title") {
@@ -843,7 +864,7 @@ pub(crate) fn classify_preview(index: usize, raw: Value) -> Option<PreviewEvent>
             kind,
             text_summary: claude_non_message_summary(&raw),
             raw,
-        });
+        };
     };
     let mut role = message
         .get("role")
@@ -863,14 +884,14 @@ pub(crate) fn classify_preview(index: usize, raw: Value) -> Option<PreviewEvent>
     } else {
         content.map(extract_text).unwrap_or_default()
     };
-    Some(PreviewEvent {
+    PreviewEvent {
         index,
         timestamp,
         role,
         kind,
         text_summary: truncate_summary(&text, 120),
         raw,
-    })
+    }
 }
 
 fn claude_non_message_summary(raw: &Value) -> String {
